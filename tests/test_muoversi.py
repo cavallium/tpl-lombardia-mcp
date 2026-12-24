@@ -1,0 +1,466 @@
+"""Mocked unit tests for MuoversiClient (Regione Lombardia /planner/api)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from tpl_lombardia_mcp.config import Config
+from tpl_lombardia_mcp.http_client import HttpClient, UpstreamError
+from tpl_lombardia_mcp.muoversi import BASE_URL, MuoversiClient, normalize_modes
+
+
+def _make_muoversi_client(tmp_path: Path, handler: Any) -> tuple[MuoversiClient, HttpClient, httpx.AsyncClient]:
+    cfg = Config(cache_dir=tmp_path)
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http = HttpClient(cfg, client=async_client)
+    return MuoversiClient(http), http, async_client
+
+
+def test_normalize_modes() -> None:
+    assert normalize_modes(None) == ["1", "2", "3", "4", "5", "6"]
+    assert normalize_modes(["train", "metro", "3", "TRAIN"]) == ["1", "2", "3"]
+    assert normalize_modes(["ferry", "cableway", "tram"]) == ["5", "6", "4"]
+    with pytest.raises(ValueError):
+        normalize_modes(["helicopter"])
+
+
+async def test_search_stops_lines_and_localities(tmp_path: Path) -> None:
+    payloads: dict[str, dict[str, Any]] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        payloads[path] = json.loads(request.content.decode())
+        if path == "stopsArea":
+            return httpx.Response(
+                200,
+                json=[{"code": "12213", "stopArea": "Milano, Duomo M1 M3", "x": "9.190313", "y": "45.464578"}],
+            )
+        if path == "lines":
+            return httpx.Response(
+                200,
+                json=[{"code": "M1", "label": "Sesto FS - Rho Fiera / Bisceglie (M1)", "line": "Linea M1"}],
+            )
+        if path == "localities":
+            return httpx.Response(200, json=[{"locality": "Bergamo"}])
+        raise AssertionError(f"Unexpected path: {request.url}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        stops = await client.search(query="Duomo", kind="stops", limit=7)
+        assert payloads["stopsArea"] == {"text": "Duomo", "maxResult": 7}
+        assert stops["count"] == 1
+        assert stops["results"][0]["code"] == "12213"
+        assert pytest.approx(stops["results"][0]["lat"], abs=1e-4) == 45.464578
+
+        lines = await client.search(query="M1", kind="lines", limit=5)
+        assert payloads["lines"] == {"text": "M1", "maxResult": 5}
+        assert lines["results"][0]["code"] == "M1"
+
+        locs = await client.search(query="Bergamo", kind="localities", limit=4)
+        assert payloads["localities"] == {"text": "Bergamo", "maxResult": 4}
+        assert locs["results"][0]["name"] == "Bergamo"
+
+        with pytest.raises(ValueError):
+            await client.search(query="x", kind="unknown_kind")
+
+
+async def test_search_nearby_uses_plural_options_and_from_date(tmp_path: Path) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{BASE_URL}/searchNearby"
+        captured.update(json.loads(request.content.decode()))
+        return httpx.Response(
+            200,
+            json={
+                "stops": [
+                    {
+                        "id": "73142",
+                        "name": "Duomo M1 M3",
+                        "line": ["15", "19"],
+                        "transportClass": "4",
+                        "x": "9.187608",
+                        "y": "45.463361",
+                    },
+                    {
+                        "id": "73143",
+                        "name": "Missori M3",
+                        "line": ["M3"],
+                        "transportClass": "2",
+                        "x": "9.1885",
+                        "y": "45.4605",
+                    },
+                ],
+                "parking": [],
+            },
+        )
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        res = await client.search(
+            kind="nearby",
+            lat=45.4642,
+            lon=9.1900,
+            max_distance_m=300,
+            modes=["tram", "metro"],
+            limit=1,
+        )
+        assert captured["stop"] == "Coordinate"
+        assert captured["x"] == "9.19"
+        assert captured["y"] == "45.4642"
+        assert captured["rifDate"] == "0"
+        assert "fromDate" in captured
+        assert "date" not in captured
+        assert captured["options"] == ["4", "2"]
+        assert "option" not in captured
+        assert captured["maxDistance"] == "300"
+
+        assert res["kind"] == "nearby"
+        assert res["count"] == 1
+        assert res["results"][0]["name"] == "Duomo M1 M3"
+        assert res["results"][0]["transport"] == "tram"
+
+        with pytest.raises(ValueError):
+            await client.search(kind="nearby")
+
+
+async def test_get_stop_timetable_uses_singular_option_and_from_date(tmp_path: Path) -> None:
+    seen_tt: dict[str, Any] = {}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if url == f"{BASE_URL}/stopsArea":
+            return httpx.Response(
+                200,
+                json=[{"code": "12213", "stopArea": "Milano, Duomo M1 M3", "x": "9.190313", "y": "45.464578"}],
+            )
+        if url == f"{BASE_URL}/stopsTimeTables":
+            seen_tt.update(json.loads(request.content.decode()))
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "1",
+                        "time": "14:00",
+                        "line": "19",
+                        "start": "MILANO, V. C. Marcello/P.za Castelli",
+                        "note": "feriale",
+                        "transport": "4",
+                        "stops": [{"time": f"14:{i:02d}", "stop": f"Stop {i}"} for i in range(40)],
+                        "principalStops": [
+                            {"time": "14:11", "stop": "MILANO, V. Monti"},
+                            {"time": "14:32", "stop": "MILANO, V. C. Marcello/P.za Castelli"},
+                        ],
+                    },
+                    {
+                        "id": "2",
+                        "time": "14:05",
+                        "line": "M1",
+                        "start": "SESTO FS",
+                        "note": "",
+                        "transport": "2",
+                        "stops": [],
+                        "principalStops": [],
+                    },
+                    {
+                        "id": "3",
+                        "time": "14:10",
+                        "line": "14",
+                        "start": "",
+                        "note": "",
+                        "transport": "4",
+                        "stops": [
+                            {"time": "14:10", "stop": "Duomo"},
+                            {"time": "14:40", "stop": "Cimitero Maggiore"},
+                        ],
+                        "principalStops": [],
+                    },
+                ],
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        res = await client.get_stop_timetable(
+            "Duomo",
+            date="2026-12-24",
+            time="14:00",
+            modes=["tram", "metro"],
+            max_distance_m=400,
+            limit=3,
+        )
+        assert seen_tt == {
+            "stop": "Milano, Duomo M1 M3",
+            "x": "9.190313",
+            "y": "45.464578",
+            "rifDate": "0",
+            "fromDate": "24/12/2026",
+            "when": "14:00",
+            "option": ["4", "2"],
+            "maxDistance": "400",
+        }
+        assert "options" not in seen_tt
+        assert "date" not in seen_tt
+
+        assert res["count"] == 3
+        assert res["total_available"] == 3
+        dep0, dep1, dep2 = res["departures"]
+        assert dep0["line"] == "19"
+        assert dep0["transport"] == "tram"
+        assert "origin" not in dep0
+        assert dep0["destination"] == "MILANO, V. C. Marcello/P.za Castelli"
+        assert "stops" not in dep0  # Giant raw stops[] omitted for compactness
+        assert dep1["destination"] == "SESTO FS"
+        assert "origin" not in dep1
+        assert dep2["destination"] == "Cimitero Maggiore"
+        assert "origin" not in dep2
+
+
+async def test_plan_trip_uses_date_and_plural_options_with_locality_fallback(tmp_path: Path) -> None:
+    seen_solutions: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode())
+        if url == f"{BASE_URL}/stopsArea":
+            text = body["text"]
+            if text == "Milano Duomo":
+                return httpx.Response(
+                    200,
+                    json=[{"code": "12213", "stopArea": "Milano, Duomo M1 M3", "x": "9.190313", "y": "45.464578"}],
+                )
+            if text == "Citta Alta":
+                # Simulate empty stopsArea -> triggers /localities fallback
+                return httpx.Response(200, json=[])
+            if text == "Bergamo Alta":
+                return httpx.Response(
+                    200,
+                    json=[{"code": "83433", "stopArea": "Bergamo, Colle Aperto", "x": "9.6601", "y": "45.7042"}],
+                )
+            return httpx.Response(200, json=[])
+        if url == f"{BASE_URL}/localities":
+            return httpx.Response(200, json=[{"locality": "Bergamo Alta"}])
+        if url == f"{BASE_URL}/solutions":
+            seen_solutions.update(body)
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "1",
+                        "duration": "01:12",
+                        "exchangesNumber": "1",
+                        "departure": "Milano, Duomo M1 M3",
+                        "departureTime": "14:15",
+                        "arrival": "Bergamo, Colle Aperto",
+                        "arrivalTime": "15:27",
+                        "transports": "METROPOLITANA, TRENO",
+                        "sections": [
+                            {
+                                "duration": "00:10",
+                                "line": "M3",
+                                "manager": "ATM",
+                                "transportDescription": "Metropolitana",
+                                "transport": "2",
+                                "departure": "Duomo M3",
+                                "departureTime": "14:15",
+                                "arrival": "Centrale FS",
+                                "arrivalTime": "14:25",
+                                "stops": [{"stop": "Montenapoleone"}, {"stop": "Turati"}, {"stop": "Repubblica"}],
+                            },
+                            {
+                                "duration": "00:49",
+                                "line": "RE 2229",
+                                "manager": "Trenord",
+                                "transportDescription": "Treno Regionale",
+                                "transport": "1",
+                                "departure": "Milano Centrale",
+                                "departureTime": "14:38",
+                                "arrival": "Bergamo",
+                                "arrivalTime": "15:27",
+                                "stops": [],
+                            },
+                        ],
+                    }
+                ],
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        res = await client.plan_trip(
+            "Milano Duomo",
+            "Citta Alta",
+            date="24/12/2026",
+            time="14:15",
+            arrival_mode=True,
+            modes=["train", "metro"],
+            max_distance_m=800,
+            limit=3,
+        )
+        assert seen_solutions == {
+            "from": "Milano, Duomo M1 M3",
+            "fromX": "9.190313",
+            "fromY": "45.464578",
+            "to": "Bergamo, Colle Aperto",
+            "toX": "9.6601",
+            "toY": "45.7042",
+            "rifDate": "1",
+            "date": "24/12/2026",
+            "when": "14:15",
+            "options": ["1", "2"],
+            "maxDistance": "800",
+        }
+        assert "fromDate" not in seen_solutions
+        assert "option" not in seen_solutions
+
+        assert res["mode"] == "arrival"
+        assert res["count"] == 1
+        it = res["itineraries"][0]
+        assert it["duration"] == "01:12"
+        assert it["changes"] == 1
+        assert len(it["legs"]) == 2
+        assert it["legs"][0]["manager"] == "ATM"
+        assert it["legs"][0]["stops_count"] == 3
+        assert it["legs"][1]["mode"] == "train"
+
+
+async def test_plan_trip_unresolved_location_raises_upstream_error(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[])
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        with pytest.raises(UpstreamError):
+            await client.plan_trip("Nowhere XYZ", "Bergamo")
+
+
+async def test_get_notices_dc_r2_contract(tmp_path: Path) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        assert str(request.url) == f"{BASE_URL}/info"
+        calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "notices": [
+                    {"title": "Orari festività", "description": "Orario festivo il 25 dicembre."},
+                    {"title": "Manutenzione", "description": "Lavori notturni."},
+                ],
+                "lastUpdate": "23/12/2026",
+            },
+        )
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        res = await client.get_notices(limit=1)
+        assert res == {
+            "source": "muoversi",
+            "count": 1,
+            "notices": [
+                {"title": "Orari festività", "text": "Orario festivo il 25 dicembre."},
+            ],
+        }
+        # Cached on second call
+        res2 = await client.get_notices(limit=5)
+        assert res2["count"] == 2
+        assert calls == 1
+
+
+async def test_explicit_coords_skip_stops_area_and_validate_inputs(tmp_path: Path) -> None:
+    called_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        called_paths.append(path)
+        if path == "stopsTimeTables":
+            return httpx.Response(200, json=[])
+        if path == "solutions":
+            body = json.loads(request.content.decode())
+            assert body["rifDate"] == "0"
+            assert body["fromX"] == "9.19"
+            assert body["fromY"] == "45.46"
+            assert body["toX"] == "9.67"
+            assert body["toY"] == "45.69"
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"Should not have called {path}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        tt = await client.get_stop_timetable(
+            "Duomo",
+            lat=45.46,
+            lon=9.19,
+            date="24/12/2026",
+            time="08:30",
+        )
+        assert tt["count"] == 0
+        trip = await client.plan_trip(
+            "Milano",
+            "Bergamo",
+            origin_lat=45.46,
+            origin_lon=9.19,
+            destination_lat=45.69,
+            destination_lon=9.67,
+            date="2026-12-24",
+            time="08:30:00",
+        )
+        assert trip["mode"] == "departure"
+        assert called_paths == ["stopsTimeTables", "solutions"]
+
+        with pytest.raises(ValueError):
+            await client.get_stop_timetable("Duomo", date="bad-date")
+        with pytest.raises(ValueError):
+            await client.plan_trip("A", "B", time="99:00")
+        with pytest.raises(ValueError):
+            await client.search(kind="stops", query="   ")
+
+
+async def test_partial_coords_raise_value_error_and_nearby_echoes_clamped_distance(
+    tmp_path: Path,
+) -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        if path == "searchNearby":
+            captured_payloads.append(json.loads(request.content.decode()))
+            return httpx.Response(200, json={"stops": []})
+        raise AssertionError(f"Should not have called upstream path {path}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        # Partial coordinates rejected in _resolve_location (get_stop_timetable & plan_trip)
+        with pytest.raises(ValueError, match="lat and lon"):
+            await client.get_stop_timetable("Duomo", lat=45.46)
+        with pytest.raises(ValueError, match="lat and lon"):
+            await client.get_stop_timetable("Duomo", lon=9.19)
+        with pytest.raises(ValueError, match="lat and lon"):
+            await client.plan_trip("Milano", "Bergamo", origin_lat=45.46)
+        with pytest.raises(ValueError, match="lat and lon"):
+            await client.plan_trip(
+                "Milano",
+                "Bergamo",
+                origin_lat=45.46,
+                origin_lon=9.19,
+                destination_lon=9.67,
+            )
+        with pytest.raises(ValueError, match="lat and lon"):
+            await client.search(kind="nearby", lat=45.46)
+
+        # Clamped max_distance_m echoed in nearby response and sent to upstream
+        res_zero = await client.search(kind="nearby", lat=45.46, lon=9.19, max_distance_m=0)
+        assert res_zero["max_distance_m"] == 1
+        assert captured_payloads[-1]["maxDistance"] == "1"
+
+        res_neg = await client.search(kind="nearby", lat=45.46, lon=9.19, max_distance_m=-250)
+        assert res_neg["max_distance_m"] == 1
+        assert captured_payloads[-1]["maxDistance"] == "1"
