@@ -360,6 +360,54 @@ class TestHtmlAndRssParsers:
         assert _parse_rss_pub_date("") is None
         assert _parse_rss_pub_date(None) is None
 
+    def test_parse_rss_mixed_content_preserves_escaped_angle_brackets(self) -> None:
+        xml_doc = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Treno &lt;S5&gt; <b>soppresso</b> &lt;Milano&gt;</title>
+            <description>Linea &lt;M2&gt; <i>rallentata</i> tra &lt;Loreto&gt; e Piola</description>
+            <link>https://example.it/mixed</link>
+          </item>
+        </channel></rss>
+        """
+        items = parse_rss(xml_doc, source="test:mixed")
+        assert len(items) == 1
+        assert items[0]["title"] == "Treno <S5> soppresso <Milano>"
+        assert items[0]["description"] == "Linea <M2> rallentata tra <Loreto> e Piola"
+
+    def test_parse_rss_scopes_doctype_rejection_to_xml_prolog(self) -> None:
+        # 1. <!DOCTYPE mentioned inside CDATA, escaped body text, or prolog comment parses cleanly
+        xml_with_body_doctype = """<?xml version="1.0" encoding="UTF-8"?>
+        <!-- comment mentioning <!DOCTYPE html> safely -->
+        <rss version="2.0"><channel>
+          <item>
+            <title>Avviso portale</title>
+            <description><![CDATA[Nota tecnica: il documento inizia con <!DOCTYPE html> e funziona.]]></description>
+            <link>https://example.it/cdata-doctype</link>
+          </item>
+          <item>
+            <title>Avviso testo</title>
+            <description>Valore &lt;!DOCTYPE html&gt; in testo</description>
+            <link>https://example.it/text-doctype</link>
+          </item>
+        </channel></rss>
+        """
+        items = parse_rss(xml_with_body_doctype, source="test:prolog")
+        assert len(items) == 2
+        assert items[0]["title"] == "Avviso portale"
+        assert items[0]["description"] == "Nota tecnica: il documento inizia con e funziona."
+        assert items[1]["title"] == "Avviso testo"
+        assert items[1]["description"] == "Valore in testo"
+
+        # 2. Real <!DOCTYPE / <!ENTITY in the XML prolog (even after PI/comments) is rejected
+        for bad_xml in (
+            '<?xml version="1.0"?><!-- header --><!DOCTYPE rss [<!ENTITY x "y">]><rss><channel/></rss>',
+            "<!-- comment with <rss> tag --><!DOCTYPE rss><rss><channel/></rss>",
+            '<?xml version="1.0"?><!ENTITY x "y"><rss><channel/></rss>',
+        ):
+            with pytest.raises(UpstreamError, match="DOCTYPE or ENTITY"):
+                parse_rss(bad_xml, source="test:prolog")
+
 
 class TestAlertsClient:
     async def test_get_atm_status_full_partial_failure_and_empty_stub(self, tmp_path: Path) -> None:
@@ -836,7 +884,27 @@ class TestAlertsClient:
         async def fake_trenord(**kwargs: Any) -> dict[str, Any]:
             trenord_kwargs.clear()
             trenord_kwargs.update(kwargs)
-            return {"direttrici": [{"code": "D01", "status": "alert"}]}
+            return {
+                "source": "trenord",
+                "count": 1,
+                "total_direttrici": 42,
+                "direttrici": [
+                    {
+                        "code": "D001",
+                        "name": "Milano-Bergamo",
+                        "description": "Milano-Bergamo",
+                        "alert": True,
+                        "severity_code": 2,
+                        "news": [
+                            {
+                                "title": "Ritardi sulla linea",
+                                "description": "Rallentamenti fino a 15 minuti.",
+                                "updated_at": "2026-12-24T09:00:00",
+                            }
+                        ],
+                    }
+                ],
+            }
 
         async def fake_muoversi(**kwargs: Any) -> dict[str, Any]:
             muoversi_kwargs.clear()
@@ -860,11 +928,13 @@ class TestAlertsClient:
             return httpx.Response(404)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
             client = AlertsClient(
-                HttpClient(_make_config(tmp_path), client=raw),
+                http,
                 get_trenord_alerts=fake_trenord,
                 get_muoversi_notices=fake_muoversi,
             )
+            assert client._http is http
 
             # Upfront validation: invalid lang rejected BEFORE any HTTP/DI call even if ATM not in sources
             with pytest.raises(ValueError, match="Unsupported language"):
@@ -889,24 +959,36 @@ class TestAlertsClient:
                 "navigazione_laghi",
                 "muoversi",
             }
-            assert trenord_kwargs == {"alerts_only": True, "news_limit": 3}
+            assert trenord_kwargs == {"alerts_only": True, "news_limit": 7}
             assert muoversi_kwargs == {"limit": 7}
-            assert res["results"]["trenord"]["direttrici"][0]["code"] == "D01"
+            assert res["results"]["trenord"]["direttrici"][0]["code"] == "D001"
             assert res["results"]["muoversi"]["notices"][0]["title"] == "Avviso Regione Lombardia"
             assert res["results"]["atm"]["metro_status"]["M1"] == "Regolare"
+            assert "errors" not in res["results"]["atm"]
+            assert "errors" not in res["results"]["autoguidovie"]
             assert "navigazione_laghi" not in res["results"]
             assert any(e["source"] == "navigazione_laghi" for e in res["errors"])
 
     async def test_get_lombardia_alerts_caps_trenord_direttrici_and_news_limit(self, tmp_path: Path) -> None:
-        seen_trenord_kwargs: dict[str, Any] = {}
+        seen_trenord_kwargs: list[dict[str, Any]] = []
 
         async def fake_trenord(**kwargs: Any) -> dict[str, Any]:
-            seen_trenord_kwargs.update(kwargs)
+            seen_trenord_kwargs.append(dict(kwargs))
             return {
                 "source": "trenord",
                 "count": 5,
                 "total_direttrici": 42,
-                "direttrici": [{"code": f"D0{i}", "alert": True} for i in range(1, 6)],
+                "direttrici": [
+                    {
+                        "code": f"D00{i}",
+                        "name": f"Linea {i}",
+                        "description": f"Direttrice {i}",
+                        "alert": True,
+                        "severity_code": 1,
+                        "news": [],
+                    }
+                    for i in range(1, 6)
+                ],
             }
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))) as raw:
@@ -915,12 +997,20 @@ class TestAlertsClient:
                 get_trenord_alerts=fake_trenord,
             )
             res = await client.get_lombardia_alerts(sources=["trenord"], limit_per_source=2)
-            assert seen_trenord_kwargs == {"alerts_only": True, "news_limit": 2}
+            assert seen_trenord_kwargs[-1] == {"alerts_only": True, "news_limit": 2}
             tn = res["results"]["trenord"]
             assert tn["count"] == 2
             assert tn["total_alerted_direttrici"] == 5
             assert tn["total_direttrici"] == 42
-            assert [d["code"] for d in tn["direttrici"]] == ["D01", "D02"]
+            assert [d["code"] for d in tn["direttrici"]] == ["D001", "D002"]
+
+            # limit_per_source=10 forwards news_limit=10 (no artificial cap of 3)
+            await client.get_lombardia_alerts(sources=["trenord"], limit_per_source=10)
+            assert seen_trenord_kwargs[-1] == {"alerts_only": True, "news_limit": 10}
+
+            # limit_per_source=50 caps news_limit at Trenord's maximum of 20
+            await client.get_lombardia_alerts(sources=["trenord"], limit_per_source=50)
+            assert seen_trenord_kwargs[-1] == {"alerts_only": True, "news_limit": 20}
 
     async def test_get_lombardia_alerts_without_di_providers(self, tmp_path: Path) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -949,14 +1039,108 @@ class TestAlertsClient:
                 "M4": "unknown",
                 "M5": "unknown",
             }
-            assert len(res["results"]["atm"]["errors"]) == 3
-            assert len(res["results"]["autoguidovie"]["errors"]) == 6
+            # Inner errors are popped out of results[src] and surfaced once in top-level errors
+            assert "errors" not in res["results"]["atm"]
+            assert "errors" not in res["results"]["autoguidovie"]
+            atm_errors = [e for e in res["errors"] if e["source"].startswith("atm:")]
+            ag_errors = [e for e in res["errors"] if e["source"].startswith("autoguidovie:")]
+            assert len(atm_errors) == 3
+            assert len(ag_errors) == 6
             assert any(e["source"] == "navigazione_laghi" for e in res["errors"])
+            assert len(res["errors"]) == 10
 
             # Explicitly requesting unconfigured DI sources logs structured errors without crashing
             res_explicit = await client.get_lombardia_alerts(sources=["trenord", "muoversi"])
             assert res_explicit["results"] == {}
             assert {e["source"] for e in res_explicit["errors"]} == {"trenord", "muoversi"}
+
+    async def test_transient_malformed_alert_feeds_do_not_poison_cache(self, tmp_path: Path) -> None:
+        counts = {"atm_rss": 0, "atm_html": 0, "ag_rss": 0, "laghi": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "alert.atm.it" in url:
+                return httpx.Response(200, json={"id": 0, "alert_title": "", "alert_text": ""})
+            if "default.aspx" in url:
+                counts["atm_html"] += 1
+                if counts["atm_html"] == 1:
+                    return httpx.Response(200, text="   ")
+                return httpx.Response(200, text='<span id="M1_Stato">Regolare</span>')
+            if "PublishingRSS.aspx" in url:
+                counts["atm_rss"] += 1
+                if counts["atm_rss"] == 1:
+                    return httpx.Response(200, text="<html><body>503 Maintenance</body></html>")
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<rss><channel><item><title>ATM Recovered</title>"
+                        "<description>OK</description><link>https://www.atm.it/ok</link></item></channel></rss>"
+                    ),
+                )
+            if "cremona.autoguidovie.it/rss" in url:
+                counts["ag_rss"] += 1
+                if counts["ag_rss"] == 1:
+                    return httpx.Response(200, text="<rss><broken>")
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<rss><channel><item><title>AG Recovered</title>"
+                        "<description>OK</description><link>https://cremona.autoguidovie.it/ok</link></item></channel></rss>"
+                    ),
+                )
+            if "navigazionelaghi.it" in url:
+                counts["laghi"] += 1
+                if counts["laghi"] == 1:
+                    return httpx.Response(200, json={"code": "rest_error", "message": "temporary"})
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": 101,
+                            "date": "2026-12-24T09:00:00",
+                            "link": "https://www.navigazionelaghi.it/avvisi/101",
+                            "title": {"rendered": "Laghi Recovered"},
+                            "excerpt": {"rendered": "<p>OK</p>"},
+                            "content": {"rendered": "<p>OK</p>"},
+                        }
+                    ],
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = AlertsClient(HttpClient(_make_config(tmp_path), client=raw))
+
+            # 1. ATM: 1st call sees blank HTML + XHTML error page RSS -> errors, nothing bad cached
+            atm_1 = await client.get_atm_status(lang="it")
+            assert {e["source"] for e in atm_1["errors"]} == {"atm:metro_status", "atm:rss"}
+            assert atm_1["infomobility_news"] == []
+
+            # 2nd call refetches both HTML and RSS and succeeds cleanly
+            atm_2 = await client.get_atm_status(lang="it")
+            assert atm_2["errors"] == []
+            assert atm_2["metro_status"]["M1"] == "Regolare"
+            assert [n["title"] for n in atm_2["infomobility_news"]] == ["ATM Recovered"]
+            assert counts["atm_html"] == 2
+            assert counts["atm_rss"] == 2
+
+            # 2. Autoguidovie: 1st call sees broken XML -> error, not cached; 2nd call succeeds
+            ag_1 = await client.get_autoguidovie_alerts(areas=["cremona"])
+            assert len(ag_1["errors"]) == 1
+            assert ag_1["alerts"] == []
+            ag_2 = await client.get_autoguidovie_alerts(areas=["cremona"])
+            assert ag_2["errors"] == []
+            assert [a["title"] for a in ag_2["alerts"]] == ["AG Recovered"]
+            assert counts["ag_rss"] == 2
+
+            # 3. Navigazione Laghi: 1st call sees dict error -> UpstreamError, not cached; 2nd call succeeds
+            with pytest.raises(UpstreamError) as exc_laghi:
+                await client.get_navigazione_laghi_alerts(limit=5)
+            assert exc_laghi.value.source == "navigazione_laghi"
+
+            laghi_2 = await client.get_navigazione_laghi_alerts(limit=5)
+            assert laghi_2["count"] == 1
+            assert laghi_2["alerts"][0]["title"] == "Laghi Recovered"
+            assert counts["laghi"] == 2
 
     async def test_get_lombardia_alerts_sources_dedup_whitespace_and_non_str(self, tmp_path: Path) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

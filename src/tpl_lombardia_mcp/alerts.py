@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
@@ -10,8 +11,17 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
 
-from ._utils import clamp_limit, clean_str, format_error_dict, gather_catching_exceptions, strip_html
-from .http_client import HttpClient, UpstreamError
+from ._utils import (
+    HTML_SKIP_TAGS,
+    WS_RE,
+    UpstreamError,
+    clamp_limit,
+    clean_str,
+    format_error_dict,
+    gather_catching_exceptions,
+    strip_html,
+)
+from .http_client import HttpClient
 
 ATM_ALERT_BASE_URL = "https://alert.atm.it"
 ATM_HOME_URL = "https://www.atm.it/it/Pagine/default.aspx"
@@ -40,7 +50,6 @@ VALID_ALERT_SOURCES: tuple[str, ...] = (
 )
 
 _METRO_LINES: tuple[str, ...] = ("M1", "M2", "M3", "M4", "M5")
-_SKIP_TAGS = frozenset({"script", "style"})
 _VOID_TAGS = frozenset(
     {
         "area",
@@ -76,9 +85,12 @@ _ANCESTOR_BOUNDARY_TAGS = frozenset(
     }
 )
 _METRO_BLOCK_TAGS = frozenset({"p", "div", "li", "tr", "td", "th", "br"})
-_WS_RE = re.compile(r"\s+")
 _AUTOGUIDOVIE_LABEL_RE = re.compile(r"(?<=\S)(CATEGORIA:|DATA INIZIO:|DATA FINE:)")
 _FORBIDDEN_XML_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)", re.IGNORECASE)
+_XML_PROLOG_WS_RE = re.compile(r"\s+")
+_XML_PI_RE = re.compile(r"<\?.*?\?>", re.DOTALL)
+_XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_XML_ROOT_START_RE = re.compile(r"<[A-Za-z_]")
 
 
 def _normalize_lang(lang: str) -> str:
@@ -144,7 +156,7 @@ class _AtmMetroStatusParser(HTMLParser):
 
     @staticmethod
     def _clean_buffer(parts: list[str]) -> str:
-        return _WS_RE.sub(" ", "".join(parts)).strip()
+        return WS_RE.sub(" ", "".join(parts)).strip()
 
     def _finish_active(self) -> None:
         if self._active_line is not None:
@@ -157,7 +169,7 @@ class _AtmMetroStatusParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in _SKIP_TAGS:
+        if t in HTML_SKIP_TAGS:
             self._skip_depth += 1
             return
         if self._skip_depth > 0:
@@ -197,7 +209,7 @@ class _AtmMetroStatusParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in _SKIP_TAGS:
+        if t in HTML_SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
         if self._skip_depth > 0:
@@ -247,8 +259,117 @@ def _local_tag(tag: str) -> str:
 
 def _element_inner_html(elem: ET.Element) -> str:
     if len(elem) > 0:
-        return (elem.text or "") + "".join(ET.tostring(sub, encoding="unicode") for sub in elem)
+        head = html.escape(elem.text, quote=False) if elem.text else ""
+        return head + "".join(ET.tostring(sub, encoding="unicode") for sub in elem)
     return elem.text or ""
+
+
+def _check_xml_prolog(trimmed: str, *, source: str) -> None:
+    """Reject DOCTYPE/ENTITY declarations strictly within the XML prolog before the root element."""
+    pos = 0
+    length = len(trimmed)
+    while pos < length:
+        if ws_match := _XML_PROLOG_WS_RE.match(trimmed, pos):
+            pos = ws_match.end()
+            continue
+        if trimmed.startswith("<?", pos):
+            pi_match = _XML_PI_RE.match(trimmed, pos)
+            if pi_match is None:
+                return
+            pos = pi_match.end()
+            continue
+        if trimmed.startswith("<!--", pos):
+            comment_match = _XML_COMMENT_RE.match(trimmed, pos)
+            if comment_match is None:
+                return
+            pos = comment_match.end()
+            continue
+        if _XML_ROOT_START_RE.match(trimmed, pos):
+            return
+        if _FORBIDDEN_XML_DECL_RE.match(trimmed, pos):
+            raise UpstreamError(
+                source=source,
+                message="Rejected XML feed containing DOCTYPE or ENTITY declaration.",
+            )
+        next_lt = trimmed.find("<", pos + 1)
+        if next_lt == -1:
+            return
+        pos = next_lt
+
+
+def _extract_rss_link(
+    child: ET.Element,
+    *,
+    child_tag: str,
+    text: str,
+    link: str,
+    fallback_link: str,
+) -> tuple[str, str]:
+    if child_tag == "link":
+        candidate_link = (child.attrib.get("href") or "").strip() or text
+        if candidate_link:
+            rel = (child.attrib.get("rel") or "").strip().lower()
+            if not link and rel in ("", "alternate"):
+                return candidate_link, fallback_link
+            if not fallback_link:
+                return link, candidate_link
+    elif child_tag == "guid" and not fallback_link:
+        is_permalink = (child.attrib.get("isPermaLink") or "").strip().lower()
+        if is_permalink != "false" and text.lower().startswith(("http://", "https://")):
+            return link, text
+    return link, fallback_link
+
+
+def _parse_rss_item(elem: ET.Element, *, include_lines: bool) -> dict[str, Any] | None:
+    title = ""
+    description = ""
+    encoded_content = ""
+    link = ""
+    fallback_link = ""
+    pub_date = ""
+    updated = ""
+    lines: list[str] = []
+    seen_lines: set[str] = set()
+
+    for child in elem:
+        child_tag = _local_tag(child.tag)
+        text = (child.text or "").strip()
+        if child_tag == "title" and not title:
+            title = strip_html(_element_inner_html(child))
+        elif child_tag in ("description", "summary", "content") and not description:
+            description = strip_html(_element_inner_html(child))
+        elif child_tag == "encoded" and not encoded_content:
+            encoded_content = strip_html(_element_inner_html(child))
+        elif child_tag in ("link", "guid"):
+            link, fallback_link = _extract_rss_link(
+                child,
+                child_tag=child_tag,
+                text=text,
+                link=link,
+                fallback_link=fallback_link,
+            )
+        elif child_tag in ("pubdate", "date", "published") and not pub_date:
+            pub_date = text
+        elif child_tag == "updated" and not updated:
+            updated = text
+        elif child_tag == "linea" and text and text not in seen_lines:
+            seen_lines.add(text)
+            lines.append(text)
+
+    final_description = description or encoded_content
+    final_link = link or fallback_link
+    if not title and not final_description and not final_link:
+        return None
+
+    entry: dict[str, Any] = {
+        "title": title,
+        "description": final_description,
+        "link": final_link,
+        "pub_date": pub_date or updated,
+    }
+    if include_lines or lines:
+        entry["lines"] = lines
+    return entry
 
 
 def parse_rss(
@@ -259,17 +380,13 @@ def parse_rss(
     include_lines: bool = False,
 ) -> list[dict[str, Any]]:
     """Parse an RSS/RDF/Atom XML feed safely, stripping HTML and preserving Autoguidovie <linea> tags."""
-    trimmed = xml_text.strip()
+    trimmed = xml_text.lstrip("\ufeff").strip()
     if not trimmed:
         raise UpstreamError(source=source, message="Empty RSS XML response.")
 
-    if _FORBIDDEN_XML_DECL_RE.search(trimmed):
-        raise UpstreamError(
-            source=source,
-            message="Rejected XML feed containing DOCTYPE or ENTITY declaration.",
-        )
+    _check_xml_prolog(trimmed, source=source)
 
-    # DOCTYPE/ENTITY declarations are rejected above; Python 3.11+ Expat also disables external entities.
+    # DOCTYPE/ENTITY declarations in the XML prolog are rejected above; Python 3.11+ Expat disables external entities.
     try:
         root = ET.fromstring(trimmed)
     except ET.ParseError as exc:
@@ -292,58 +409,9 @@ def parse_rss(
     for elem in root.iter():
         if _local_tag(elem.tag) != target_tag:
             continue
-        title = ""
-        description = ""
-        encoded_content = ""
-        link = ""
-        fallback_link = ""
-        pub_date = ""
-        updated = ""
-        lines: list[str] = []
-        seen_lines: set[str] = set()
-
-        for child in elem:
-            child_tag = _local_tag(child.tag)
-            text = (child.text or "").strip()
-            if child_tag == "title" and not title:
-                title = strip_html(_element_inner_html(child))
-            elif child_tag in ("description", "summary", "content") and not description:
-                description = strip_html(_element_inner_html(child))
-            elif child_tag == "encoded" and not encoded_content:
-                encoded_content = strip_html(_element_inner_html(child))
-            elif child_tag == "link":
-                candidate_link = (child.attrib.get("href") or "").strip() or text
-                if candidate_link:
-                    rel = (child.attrib.get("rel") or "").strip().lower()
-                    if not link and rel in ("", "alternate"):
-                        link = candidate_link
-                    elif not fallback_link:
-                        fallback_link = candidate_link
-            elif child_tag == "guid" and not fallback_link:
-                is_permalink = (child.attrib.get("isPermaLink") or "").strip().lower()
-                if is_permalink != "false" and text.lower().startswith(("http://", "https://")):
-                    fallback_link = text
-            elif child_tag in ("pubdate", "date", "published") and not pub_date:
-                pub_date = text
-            elif child_tag == "updated" and not updated:
-                updated = text
-            elif child_tag == "linea" and text and text not in seen_lines:
-                seen_lines.add(text)
-                lines.append(text)
-
-        final_description = description or encoded_content
-        final_link = link or fallback_link
-        if not title and not final_description and not final_link:
+        entry = _parse_rss_item(elem, include_lines=include_lines)
+        if entry is None:
             continue
-
-        entry: dict[str, Any] = {
-            "title": title,
-            "description": final_description,
-            "link": final_link,
-            "pub_date": pub_date or updated,
-        }
-        if include_lines or lines:
-            entry["lines"] = lines
         items.append(entry)
         if effective_limit is not None and len(items) >= effective_limit:
             break
@@ -400,6 +468,76 @@ def _parse_atm_alert_payload(payload: Any) -> dict[str, Any] | list[dict[str, An
     return None
 
 
+def _validate_atm_alert_payload(payload: Any) -> None:
+    if payload is not None and not isinstance(payload, (Mapping, list)):
+        raise UpstreamError(
+            source="atm:alert",
+            message=f"Unexpected ATM alert JSON payload type: {type(payload).__name__}.",
+        )
+
+
+def _validate_atm_metro_html(text: str) -> None:
+    stripped = text.strip()
+    if not stripped:
+        raise UpstreamError(
+            source="atm:metro_status",
+            message="Empty HTML response from ATM homepage.",
+        )
+    if "<" not in stripped:
+        raise UpstreamError(
+            source="atm:metro_status",
+            message="Unexpected non-HTML response from ATM homepage.",
+        )
+
+
+def _validate_rss_text(text: str, *, source: str) -> None:
+    parse_rss(text, source=source, limit=1)
+
+
+def _make_rss_validator(source: str) -> Callable[[str], None]:
+    def _validate(text: str) -> None:
+        _validate_rss_text(text, source=source)
+
+    return _validate
+
+
+def _validate_navigazione_laghi_payload(payload: Any) -> None:
+    if not isinstance(payload, list):
+        raise UpstreamError(
+            source="navigazione_laghi",
+            message="Unexpected non-list JSON response from Navigazione Laghi WP REST API.",
+        )
+
+
+def _normalize_source_outcome(
+    src: str,
+    outcome: Any,
+    *,
+    effective_limit: int,
+    errors: list[dict[str, Any]],
+) -> Any | None:
+    if isinstance(outcome, Exception):
+        errors.append(format_error_dict(outcome, default_source=src))
+        return None
+    if not isinstance(outcome, Mapping):
+        return outcome
+
+    cleaned = dict(outcome)
+    sub_errors = cleaned.pop("errors", None)
+    if isinstance(sub_errors, list) and sub_errors:
+        errors.extend(sub_errors)
+
+    if src == "trenord":
+        raw_direttrici = cleaned.get("direttrici")
+        if isinstance(raw_direttrici, list):
+            total_alerted = len(raw_direttrici)
+            capped = raw_direttrici[:effective_limit]
+            cleaned["count"] = len(capped)
+            cleaned["total_alerted_direttrici"] = total_alerted
+            cleaned["direttrici"] = capped
+    return cleaned
+
+
 class AlertsClient:
     """Client for ATM status/alerts, Autoguidovie RSS, Navigazione Laghi, and unified Lombardia alerts."""
 
@@ -410,7 +548,7 @@ class AlertsClient:
         get_trenord_alerts: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         get_muoversi_notices: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
-        self.http = http
+        self._http = http
         self._get_trenord_alerts = get_trenord_alerts
         self._get_muoversi_notices = get_muoversi_notices
 
@@ -422,20 +560,23 @@ class AlertsClient:
         metro_url = ATM_HOME_URL_EN if norm_lang == "en" else ATM_HOME_URL
 
         alert_res, metro_res, rss_res = await gather_catching_exceptions(
-            self.http.get_json(
+            self._http.get_json(
                 f"{ATM_ALERT_BASE_URL}/{norm_lang}",
                 source="atm:alert",
                 cache_ttl=60.0,
+                validator=_validate_atm_alert_payload,
             ),
-            self.http.get_text(
+            self._http.get_text(
                 metro_url,
                 source="atm:metro_status",
                 cache_ttl=60.0,
+                validator=_validate_atm_metro_html,
             ),
-            self.http.get_text(
+            self._http.get_text(
                 ATM_INFOMOBILITY_RSS_URL,
                 source="atm:rss",
                 cache_ttl=300.0,
+                validator=_make_rss_validator("atm:rss"),
             ),
         )
 
@@ -499,10 +640,11 @@ class AlertsClient:
 
         responses = await gather_catching_exceptions(
             *(
-                self.http.get_text(
+                self._http.get_text(
                     AUTOGUIDOVIE_RSS_FEEDS[area],
                     source=f"autoguidovie:{area}",
                     cache_ttl=300.0,
+                    validator=_make_rss_validator(f"autoguidovie:{area}"),
                 )
                 for area in selected_areas
             )
@@ -549,17 +691,14 @@ class AlertsClient:
     async def get_navigazione_laghi_alerts(self, *, limit: int = 10) -> dict[str, Any]:
         """Fetch Navigazione Laghi (Como, Maggiore, Garda) service alerts via WordPress REST API."""
         effective_limit = clamp_limit(limit, default=10, max_limit=100)
-        payload = await self.http.get_json(
+        payload = await self._http.get_json(
             NAVIGAZIONE_LAGHI_ALERTS_URL,
             source="navigazione_laghi",
             params={"per_page": effective_limit},
             cache_ttl=300.0,
+            validator=_validate_navigazione_laghi_payload,
         )
-        if not isinstance(payload, list):
-            raise UpstreamError(
-                source="navigazione_laghi",
-                message="Unexpected non-list JSON response from Navigazione Laghi WP REST API.",
-            )
+        _validate_navigazione_laghi_payload(payload)
 
         all_alerts: list[dict[str, Any]] = []
         for post in payload:
@@ -591,6 +730,49 @@ class AlertsClient:
             "total_matched": len(all_alerts),
         }
 
+    def _select_alert_sources(self, sources: list[str] | None) -> list[str]:
+        if sources is None:
+            selected: list[str] = ["atm"]
+            if self._get_trenord_alerts is not None:
+                selected.append("trenord")
+            selected.extend(["autoguidovie", "navigazione_laghi"])
+            if self._get_muoversi_notices is not None:
+                selected.append("muoversi")
+            return selected
+        return _validate_selection(
+            sources,
+            VALID_ALERT_SOURCES,
+            "sources",
+            item_label="alert source(s)",
+        )
+
+    def _build_source_task(
+        self,
+        src: str,
+        *,
+        norm_lang: str,
+        effective_limit: int,
+    ) -> tuple[Awaitable[dict[str, Any]] | None, dict[str, Any] | None]:
+        if src == "atm":
+            return self.get_atm_status(lang=norm_lang, limit=effective_limit), None
+        if src == "autoguidovie":
+            return self.get_autoguidovie_alerts(limit=effective_limit), None
+        if src == "navigazione_laghi":
+            return self.get_navigazione_laghi_alerts(limit=effective_limit), None
+        if src == "trenord":
+            if self._get_trenord_alerts is None:
+                return None, {
+                    "source": "trenord",
+                    "error": "Trenord alerts provider is not configured on AlertsClient.",
+                }
+            return self._get_trenord_alerts(alerts_only=True, news_limit=min(20, effective_limit)), None
+        if self._get_muoversi_notices is None:
+            return None, {
+                "source": "muoversi",
+                "error": "Muoversi notices provider is not configured on AlertsClient.",
+            }
+        return self._get_muoversi_notices(limit=effective_limit), None
+
     async def get_lombardia_alerts(
         self,
         *,
@@ -601,81 +783,34 @@ class AlertsClient:
         """Aggregate alerts concurrently across selected Lombardia transit sources."""
         norm_lang = _normalize_lang(lang)
         effective_limit = clamp_limit(limit_per_source, default=10, max_limit=100)
-
-        if sources is None:
-            selected: list[str] = ["atm"]
-            if self._get_trenord_alerts is not None:
-                selected.append("trenord")
-            selected.extend(["autoguidovie", "navigazione_laghi"])
-            if self._get_muoversi_notices is not None:
-                selected.append("muoversi")
-        else:
-            selected = _validate_selection(
-                sources,
-                VALID_ALERT_SOURCES,
-                "sources",
-                item_label="alert source(s)",
-            )
+        selected = self._select_alert_sources(sources)
 
         tasks: list[tuple[str, Awaitable[dict[str, Any]]]] = []
         errors: list[dict[str, Any]] = []
 
         for src in selected:
-            if src == "atm":
-                tasks.append((src, self.get_atm_status(lang=norm_lang, limit=effective_limit)))
-            elif src == "autoguidovie":
-                tasks.append((src, self.get_autoguidovie_alerts(limit=effective_limit)))
-            elif src == "navigazione_laghi":
-                tasks.append((src, self.get_navigazione_laghi_alerts(limit=effective_limit)))
-            elif src == "trenord":
-                if self._get_trenord_alerts is None:
-                    errors.append(
-                        {
-                            "source": "trenord",
-                            "error": "Trenord alerts provider is not configured on AlertsClient.",
-                        }
-                    )
-                else:
-                    tasks.append(
-                        (
-                            src,
-                            self._get_trenord_alerts(alerts_only=True, news_limit=min(3, effective_limit)),
-                        )
-                    )
-            elif src == "muoversi":
-                if self._get_muoversi_notices is None:
-                    errors.append(
-                        {
-                            "source": "muoversi",
-                            "error": "Muoversi notices provider is not configured on AlertsClient.",
-                        }
-                    )
-                else:
-                    tasks.append((src, self._get_muoversi_notices(limit=effective_limit)))
+            coro, config_error = self._build_source_task(
+                src,
+                norm_lang=norm_lang,
+                effective_limit=effective_limit,
+            )
+            if config_error is not None:
+                errors.append(config_error)
+            elif coro is not None:
+                tasks.append((src, coro))
 
         raw_results = await gather_catching_exceptions(*(coro for _, coro in tasks))
 
         results_by_source: dict[str, Any] = {}
         for (src, _), outcome in zip(tasks, raw_results, strict=True):
-            if isinstance(outcome, Exception):
-                errors.append(format_error_dict(outcome, default_source=src))
-                continue
-            source_result: Any = outcome
-            if src == "trenord" and isinstance(outcome, Mapping):
-                raw_direttrici = outcome.get("direttrici")
-                if isinstance(raw_direttrici, list):
-                    total_alerted = len(raw_direttrici)
-                    capped = raw_direttrici[:effective_limit]
-                    source_result = {
-                        **outcome,
-                        "count": len(capped),
-                        "total_alerted_direttrici": total_alerted,
-                        "direttrici": capped,
-                    }
-            results_by_source[src] = source_result
-            sub_errors = source_result.get("errors") if isinstance(source_result, Mapping) else None
-            if isinstance(sub_errors, list) and sub_errors:
-                errors.extend(sub_errors)
+            normalized = _normalize_source_outcome(
+                src,
+                outcome,
+                effective_limit=effective_limit,
+                errors=errors,
+            )
+            if normalized is not None:
+                results_by_source[src] = normalized
 
         return {
             "sources_requested": selected,

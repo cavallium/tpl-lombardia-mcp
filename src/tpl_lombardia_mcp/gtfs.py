@@ -7,9 +7,12 @@ import contextlib
 import csv
 import io
 import json
+import lzma
 import math
 import os
 import sqlite3
+import struct
+import threading
 import uuid
 import zipfile
 import zlib
@@ -19,17 +22,22 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ._utils import (
+    ROME_TZ,
+    UpstreamError,
     clamp_limit,
     clean_str,
+    fold_text,
+    haversine_km,
+    normalize_str_or_int,
     parse_date_rome,
     parse_time_hms,
-    to_float,
+    rome_now,
+    sanitize_coords,
     to_int,
-    validate_coords,
-    validate_radius_km,
+    validate_proximity,
 )
-from .config import GTFS_FEEDS, ROME_TZ, GtfsFeedSpec
-from .http_client import HttpClient, UpstreamError, fold_text, haversine_km, rome_now
+from .config import GTFS_FEEDS, GtfsFeedSpec
+from .http_client import HttpClient
 
 _fcntl: Any
 try:
@@ -37,12 +45,12 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = None
 
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
 _SQLITE_INT64_MIN = -(1 << 63)
 _SQLITE_INT64_MAX = (1 << 63) - 1
 
 _STOPS_SELECT = (
-    "SELECT stop_id, stop_code, stop_name, stop_name_folded, "
+    "SELECT stop_id, stop_code, stop_code_folded, stop_name, stop_name_folded, "
     "stop_lat, stop_lon, location_type, parent_station, platform_code "
     "FROM stops"
 )
@@ -200,10 +208,34 @@ def _format_ymd(d: date) -> str:
     return f"{d.year:04d}{d.month:02d}{d.day:02d}"
 
 
-def _format_ymd_iso(ymd: str | None) -> str | None:
-    if not ymd or len(ymd) != 8 or not (ymd.isascii() and ymd.isdigit()):
-        return ymd or None
-    return f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}"
+def _format_gtfs_date(raw: str | None) -> str | None:
+    """Format a GTFS YYYYMMDD date string as ISO YYYY-MM-DD, returning None when blank."""
+    if not raw:
+        return None
+    if len(raw) == 8 and raw.isascii() and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+    return raw
+
+
+def _sanitize_header_value(value: str | None) -> str | None:
+    """Strip an HTTP header value, dropping empty strings or values with non-ASCII/control chars (except HTAB)."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) >= 127 or (ord(ch) < 32 and ch != "\t") for ch in cleaned):
+        return None
+    return cleaned
+
+
+class _BuildCancelled(Exception):
+    """Internal sentinel raised when a background GTFS SQLite build is cancelled."""
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _BuildCancelled()
 
 
 def _is_valid_ymd(raw: str) -> bool:
@@ -240,9 +272,14 @@ def _service_day_anchor_utc(service_date: date) -> datetime:
     return noon.astimezone(UTC) - timedelta(hours=12)
 
 
+def _wall_clock_from_anchor(anchor_utc: datetime, sec: int) -> datetime:
+    """Convert GTFS (service-day UTC anchor, seconds since noon-minus-12h) to Europe/Rome wall-clock datetime."""
+    return (anchor_utc + timedelta(seconds=sec)).astimezone(ROME_TZ)
+
+
 def _wall_clock_dt(service_date: date, sec: int) -> datetime:
     """Convert GTFS (service_date, seconds since noon-minus-12h) to Europe/Rome wall-clock datetime."""
-    return (_service_day_anchor_utc(service_date) + timedelta(seconds=sec)).astimezone(ROME_TZ)
+    return _wall_clock_from_anchor(_service_day_anchor_utc(service_date), sec)
 
 
 def _wall_time_utc(base_date: date, sec: int, *, fold: int) -> datetime:
@@ -305,29 +342,50 @@ def _lock_path(db_path: Path) -> Path:
     return db_path.with_name(f"{db_path.name}.lock")
 
 
-def _acquire_file_lock(lock_path: Path) -> io.BufferedRandom:
+def _open_lock_file(lock_path: Path) -> io.BufferedRandom:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+b")
+    return lock_path.open("a+b")
+
+
+def _try_flock_nb(fh: io.BufferedRandom) -> bool:
+    """Attempt a non-blocking exclusive flock; returns False when currently held by another holder."""
+    if _fcntl is None:
+        return True
     try:
-        if _fcntl is not None:
-            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
-    except Exception:
-        with contextlib.suppress(OSError):
-            fh.close()
-        raise
-    return fh
+        _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
 
 
-def _release_file_lock(fh: io.BufferedRandom | None) -> None:
+def _release_file_lock(fh: io.BufferedRandom | None, *, unlock: bool = True) -> None:
     if fh is None:
         return
     try:
-        if _fcntl is not None:
+        if unlock and _fcntl is not None:
             with contextlib.suppress(OSError):
                 _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
     finally:
         with contextlib.suppress(OSError):
             fh.close()
+
+
+def _geo_bounding_box(
+    lat: float,
+    lon: float,
+    radius_km: float,
+) -> tuple[float, float, tuple[float, float] | None]:
+    """Compute an exact spherical lat/lon bounding box; returns None for lon bounds near poles/antimeridian."""
+    r = radius_km / 6371.0088
+    lat_delta = math.degrees(r) + 1e-6
+    sin_r = math.sin(r)
+    cos_lat = math.cos(math.radians(lat))
+    lon_bounds: tuple[float, float] | None = None
+    if cos_lat > 1e-12 and sin_r < cos_lat:
+        lon_delta = math.degrees(math.asin(sin_r / cos_lat)) + 1e-6
+        if lon - lon_delta > -180.0 and lon + lon_delta < 180.0:
+            lon_bounds = (lon - lon_delta, lon + lon_delta)
+    return (lat - lat_delta, lat + lat_delta, lon_bounds)
 
 
 def _compute_ephemeris_window(
@@ -393,6 +451,7 @@ class _BoundedZipMemberStream(io.RawIOBase):
         total_counter: list[int],
         source: str,
         member_name: str,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self._raw = raw
         self._max_bytes = max_bytes
@@ -400,11 +459,13 @@ class _BoundedZipMemberStream(io.RawIOBase):
         self._member_bytes = 0
         self._source = source
         self._member_name = member_name
+        self._cancel_event = cancel_event
 
     def readable(self) -> bool:
         return True
 
     def readinto(self, b: Any) -> int:
+        _check_cancelled(self._cancel_event)
         chunk = self._raw.read(len(b))
         n = len(chunk)
         if n == 0:
@@ -466,7 +527,9 @@ def _open_csv_member(
     max_bytes: int,
     total_counter: list[int],
     source: str,
+    cancel_event: threading.Event | None = None,
 ) -> Generator[csv.DictReader[str], None, None]:
+    _check_cancelled(cancel_event)
     raw_stream = zf.open(info, "r")
     text_stream: io.TextIOWrapper | None = None
     try:
@@ -476,6 +539,7 @@ def _open_csv_member(
             total_counter=total_counter,
             source=source,
             member_name=info.filename,
+            cancel_event=cancel_event,
         )
         buffered = io.BufferedReader(bounded)
         text_stream = io.TextIOWrapper(buffered, encoding="utf-8-sig", errors="replace", newline="")
@@ -488,6 +552,30 @@ def _open_csv_member(
             text_stream.close()
         else:
             raw_stream.close()
+
+
+@contextlib.contextmanager
+def _readonly_query_db(
+    db_path: Path,
+    *,
+    source: str = "gtfs",
+) -> Generator[sqlite3.Connection, None, None]:
+    """Open a local GTFS SQLite cache read-only, wrapping SQLite/OS errors as UpstreamError."""
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_sqlite(db_path, readonly=True)
+        conn.row_factory = sqlite3.Row
+        yield conn
+    except (sqlite3.Error, OSError) as exc:
+        raise UpstreamError(
+            source=source,
+            message=f"Failed to query local GTFS SQLite cache ({db_path.name}): {exc}",
+            hint="Retry with refresh=True to rebuild the local GTFS cache.",
+        ) from exc
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
 
 
 def _open_sqlite(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
@@ -518,6 +606,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE stops (
             stop_id TEXT PRIMARY KEY,
             stop_code TEXT,
+            stop_code_folded TEXT,
             stop_name TEXT,
             stop_name_folded TEXT,
             stop_lat REAL,
@@ -583,7 +672,7 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
         CREATE INDEX idx_stops_name_folded ON stops(stop_name_folded);
-        CREATE INDEX idx_stops_code ON stops(LOWER(stop_code));
+        CREATE INDEX idx_stops_code_folded ON stops(stop_code_folded);
         CREATE INDEX idx_stops_parent ON stops(parent_station);
         CREATE INDEX idx_routes_short_name_folded ON routes(route_short_name_folded);
         CREATE INDEX idx_routes_id_folded ON routes(route_id_folded);
@@ -598,6 +687,8 @@ def _insert_batched(
     sql: str,
     rows_iter: Any,
     batch_size: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     batch: list[tuple[Any, ...]] = []
     count = 0
@@ -605,9 +696,11 @@ def _insert_batched(
         batch.append(row)
         count += 1
         if len(batch) >= batch_size:
+            _check_cancelled(cancel_event)
             conn.executemany(sql, batch)
             batch.clear()
     if batch:
+        _check_cancelled(cancel_event)
         conn.executemany(sql, batch)
     return count
 
@@ -647,21 +740,30 @@ def _load_agencies(reader: csv.DictReader[str]) -> list[dict[str, str]]:
     return agencies
 
 
-def _load_stops(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_size: int) -> None:
+def _load_stops(
+    conn: sqlite3.Connection,
+    reader: csv.DictReader[str],
+    batch_size: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     def _rows() -> Iterator[tuple[Any, ...]]:
         for row in reader:
             stop_id = _col(row, "stop_id")
             if not stop_id:
                 continue
+            stop_code = _col(row, "stop_code")
             stop_name = _col(row, "stop_name")
+            stop_lat, stop_lon = sanitize_coords(row.get("stop_lat"), row.get("stop_lon"))
             loc_type = _to_sqlite_int(_col(row, "location_type"))
             yield (
                 stop_id,
-                _col(row, "stop_code"),
+                stop_code,
+                fold_text(stop_code),
                 stop_name,
                 fold_text(stop_name),
-                to_float(_col(row, "stop_lat")),
-                to_float(_col(row, "stop_lon")),
+                stop_lat,
+                stop_lon,
                 loc_type if loc_type is not None else 0,
                 _col(row, "parent_station"),
                 _col(row, "platform_code"),
@@ -670,15 +772,22 @@ def _load_stops(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_siz
     _insert_batched(
         conn,
         "INSERT OR REPLACE INTO stops ("
-        "stop_id, stop_code, stop_name, stop_name_folded, "
+        "stop_id, stop_code, stop_code_folded, stop_name, stop_name_folded, "
         "stop_lat, stop_lon, location_type, parent_station, platform_code"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         _rows(),
         batch_size,
+        cancel_event=cancel_event,
     )
 
 
-def _load_routes(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_size: int) -> None:
+def _load_routes(
+    conn: sqlite3.Connection,
+    reader: csv.DictReader[str],
+    batch_size: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     def _rows() -> Iterator[tuple[Any, ...]]:
         for row in reader:
             route_id = _col(row, "route_id")
@@ -706,10 +815,17 @@ def _load_routes(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_si
         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         _rows(),
         batch_size,
+        cancel_event=cancel_event,
     )
 
 
-def _load_trips(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_size: int) -> None:
+def _load_trips(
+    conn: sqlite3.Connection,
+    reader: csv.DictReader[str],
+    batch_size: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     def _rows() -> Iterator[tuple[Any, ...]]:
         for row in reader:
             trip_id = _col(row, "trip_id")
@@ -731,10 +847,17 @@ def _load_trips(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_siz
         ") VALUES (?, ?, ?, ?, ?, ?)",
         _rows(),
         batch_size,
+        cancel_event=cancel_event,
     )
 
 
-def _load_stop_times(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_size: int) -> int:
+def _load_stop_times(
+    conn: sqlite3.Connection,
+    reader: csv.DictReader[str],
+    batch_size: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> int:
     # Per trip_id: [min_seq, max_seq, max_seq_count, total_count]
     trip_stats: dict[str, list[int]] = {}
 
@@ -777,8 +900,10 @@ def _load_stop_times(conn: sqlite3.Connection, reader: csv.DictReader[str], batc
         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         _rows(),
         batch_size,
+        cancel_event=cancel_event,
     )
     if trip_stats:
+        _check_cancelled(cancel_event)
         conn.executemany(
             "UPDATE trips SET max_stop_seq = ?, stop_count = ? WHERE trip_id = ?",
             (
@@ -793,6 +918,8 @@ def _load_calendar(
     conn: sqlite3.Connection,
     reader: csv.DictReader[str],
     batch_size: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str | None, str | None]:
     min_date: str | None = None
     max_date: str | None = None
@@ -823,6 +950,7 @@ def _load_calendar(
         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         _rows(),
         batch_size,
+        cancel_event=cancel_event,
     )
     return min_date, max_date
 
@@ -831,6 +959,8 @@ def _load_calendar_dates(
     conn: sqlite3.Connection,
     reader: csv.DictReader[str],
     batch_size: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str | None, str | None]:
     min_date: str | None = None
     max_date: str | None = None
@@ -855,6 +985,7 @@ def _load_calendar_dates(
         "INSERT INTO calendar_dates (service_id, date, exception_type) VALUES (?, ?, ?)",
         _rows(),
         batch_size,
+        cancel_event=cancel_event,
     )
     return min_date, max_date
 
@@ -881,6 +1012,35 @@ def _merge_date_bounds(*bounds: tuple[str | None, str | None]) -> tuple[str | No
     return min_date, max_date
 
 
+def _resolve_feed_date_bounds(
+    cal_bounds: tuple[str | None, str | None],
+    cal_date_bounds: tuple[str | None, str | None],
+    feed_info_row: dict[str, str],
+) -> tuple[str | None, str | None]:
+    min_date, max_date = _merge_date_bounds(cal_bounds, cal_date_bounds)
+    # Fallback to feed_info dates only if neither calendar nor calendar_dates yielded bounds
+    if min_date is None and _is_valid_ymd(feed_info_row.get("feed_start_date", "")):
+        min_date = feed_info_row["feed_start_date"]
+    if max_date is None and _is_valid_ymd(feed_info_row.get("feed_end_date", "")):
+        max_date = feed_info_row["feed_end_date"]
+    return min_date, max_date
+
+
+def _build_conditional_headers(
+    busone_hdrs: dict[str, str],
+    compatible_meta: dict[str, str] | None,
+) -> dict[str, str]:
+    req_headers = dict(busone_hdrs)
+    if compatible_meta is not None:
+        clean_etag = _sanitize_header_value(compatible_meta.get("etag"))
+        clean_last_modified = _sanitize_header_value(compatible_meta.get("last_modified"))
+        if clean_etag is not None:
+            req_headers["If-None-Match"] = clean_etag
+        if clean_last_modified is not None:
+            req_headers["If-Modified-Since"] = clean_last_modified
+    return req_headers
+
+
 class GtfsEngine:
     """Lazy on-demand GTFS static downloader, SQLite indexer, and calendar/ephemeris query engine."""
 
@@ -889,7 +1049,7 @@ class GtfsEngine:
     SQLITE_BATCH_SIZE: int = 5_000
 
     def __init__(self, http: HttpClient) -> None:
-        self.http = http
+        self._http = http
         self._locks: dict[str, asyncio.Lock] = {}
 
     def _get_lock(self, feed_id: str) -> asyncio.Lock:
@@ -900,7 +1060,7 @@ class GtfsEngine:
         return lock
 
     def _db_path(self, feed_id: str) -> Path:
-        return self.http.config.cache_dir / f"{feed_id}.sqlite"
+        return self._http.config.cache_dir / f"{feed_id}.sqlite"
 
     def _get_spec(self, feed_id: str) -> GtfsFeedSpec:
         normalized = (clean_str(feed_id) or "").lower()
@@ -956,10 +1116,16 @@ class GtfsEngine:
                     db_meta[key] = sidecar[key]
         return db_meta
 
+    def _load_compatible_meta(self, db_path: Path) -> dict[str, str] | None:
+        meta = self._read_meta(db_path)
+        if meta is not None and meta.get("schema_version") == _SCHEMA_VERSION:
+            return meta
+        return None
+
     def _is_fresh(self, meta: dict[str, str]) -> bool:
         if meta.get("schema_version") != _SCHEMA_VERSION:
             return False
-        ttl_hours = self.http.config.gtfs_ttl_hours
+        ttl_hours = self._http.config.gtfs_ttl_hours
         if not math.isfinite(ttl_hours) or ttl_hours <= 0:
             return False
         raw_checked = meta.get("checked_at", "").strip()
@@ -976,7 +1142,7 @@ class GtfsEngine:
 
     def _format_feed_status(self, spec: GtfsFeedSpec, meta: dict[str, str] | None) -> dict[str, Any]:
         payload = spec.to_dict()
-        enabled = not spec.requires_busone or self.http.config.enable_busone
+        enabled = not spec.requires_busone or self._http.config.enable_busone
         cached = meta is not None
         payload.update(
             {
@@ -984,8 +1150,8 @@ class GtfsEngine:
                 "cached": cached,
                 "checked_at": (meta.get("checked_at") or None) if meta else None,
                 "downloaded_at": (meta.get("downloaded_at") or None) if meta else None,
-                "min_date": (meta.get("min_date") or None) if meta else None,
-                "max_date": (meta.get("max_date") or None) if meta else None,
+                "min_date": _format_gtfs_date(meta.get("min_date")) if meta else None,
+                "max_date": _format_gtfs_date(meta.get("max_date")) if meta else None,
                 "routes_count": to_int(meta.get("routes_count")) if meta else None,
                 "stops_count": to_int(meta.get("stops_count")) if meta else None,
                 "trips_count": to_int(meta.get("trips_count")) if meta else None,
@@ -993,8 +1159,16 @@ class GtfsEngine:
         )
         return payload
 
-    def list_feeds_status(self) -> list[dict[str, Any]]:
-        """Return metadata and local SQLite cache status for all configured GTFS feeds."""
+    def list_feeds_status(self, include_cache_status: bool = True) -> list[dict[str, Any]]:
+        """Return metadata and optional local SQLite cache status for all configured GTFS feeds."""
+        if not include_cache_status:
+            return [
+                {
+                    **spec.to_dict(),
+                    "enabled": (not spec.requires_busone) or self._http.config.enable_busone,
+                }
+                for spec in GTFS_FEEDS.values()
+            ]
         statuses: list[dict[str, Any]] = []
         for spec in GTFS_FEEDS.values():
             meta = self._read_meta(self._db_path(spec.feed_id))
@@ -1034,30 +1208,156 @@ class GtfsEngine:
         base_meta: dict[str, str],
         etag: str | None,
         last_modified: str | None,
+        *,
+        source: str = "gtfs",
     ) -> dict[str, str]:
         updated = dict(base_meta)
         updated["checked_at"] = datetime.now(UTC).isoformat()
-        if etag:
-            updated["etag"] = etag
-        if last_modified:
-            updated["last_modified"] = last_modified
-        self._write_meta_sidecar(db_path, updated)
+        clean_etag = _sanitize_header_value(etag)
+        clean_last_modified = _sanitize_header_value(last_modified)
+        updated["etag"] = clean_etag if clean_etag is not None else (_sanitize_header_value(updated.get("etag")) or "")
+        updated["last_modified"] = (
+            clean_last_modified
+            if clean_last_modified is not None
+            else (_sanitize_header_value(updated.get("last_modified")) or "")
+        )
+        self._write_meta_sidecar(db_path, updated, source=source)
         return updated
 
     @contextlib.asynccontextmanager
     async def _feed_file_lock(self, db_path: Path, *, source: str) -> AsyncGenerator[None, None]:
         lock_path = _lock_path(db_path)
+        fh: io.BufferedRandom | None = None
+        locked = False
+        open_task: asyncio.Task[io.BufferedRandom] | None = None
         try:
-            fh = await asyncio.to_thread(_acquire_file_lock, lock_path)
+            open_task = asyncio.create_task(asyncio.to_thread(_open_lock_file, lock_path))
+            fh = await asyncio.shield(open_task)
+            while not _try_flock_nb(fh):  # noqa: ASYNC110 - cross-process flock cannot use in-process Event
+                await asyncio.sleep(0.02)
+            locked = True
         except OSError as exc:
+            _release_file_lock(fh, unlock=locked)
             raise UpstreamError(
                 source=source,
                 message=f"Failed to acquire GTFS cache lock ({lock_path.name}): {exc}",
             ) from exc
+        except BaseException:
+            if fh is None and open_task is not None:
+                with contextlib.suppress(BaseException):
+                    fh = await open_task
+            _release_file_lock(fh, unlock=locked)
+            raise
         try:
             yield
         finally:
-            _release_file_lock(fh)
+            _release_file_lock(fh, unlock=True)
+
+    def _populate_sqlite_from_zip(
+        self,
+        conn: sqlite3.Connection,
+        zf: zipfile.ZipFile,
+        members: dict[str, zipfile.ZipInfo],
+        *,
+        source: str,
+        cancel_event: threading.Event | None,
+    ) -> tuple[list[dict[str, str]], int, str | None, str | None, dict[str, str]]:
+        max_uncompressed = self.MAX_UNCOMPRESSED_BYTES
+        batch_size = self.SQLITE_BATCH_SIZE
+        total_decompressed = [0]
+
+        def _open(member_name: str) -> contextlib.AbstractContextManager[csv.DictReader[str]]:
+            return _open_csv_member(
+                zf,
+                members[member_name],
+                max_bytes=max_uncompressed,
+                total_counter=total_decompressed,
+                source=source,
+                cancel_event=cancel_event,
+            )
+
+        agencies_summary: list[dict[str, str]] = []
+        if "agency.txt" in members:
+            with _open("agency.txt") as reader:
+                agencies_summary = _load_agencies(reader)
+
+        with _open("stops.txt") as reader:
+            _load_stops(conn, reader, batch_size, cancel_event=cancel_event)
+
+        with _open("routes.txt") as reader:
+            _load_routes(conn, reader, batch_size, cancel_event=cancel_event)
+
+        if "trips.txt" in members:
+            with _open("trips.txt") as reader:
+                _load_trips(conn, reader, batch_size, cancel_event=cancel_event)
+
+        stop_times_count = 0
+        if "stop_times.txt" in members:
+            with _open("stop_times.txt") as reader:
+                stop_times_count = _load_stop_times(conn, reader, batch_size, cancel_event=cancel_event)
+
+        cal_bounds: tuple[str | None, str | None] = (None, None)
+        if "calendar.txt" in members:
+            with _open("calendar.txt") as reader:
+                cal_bounds = _load_calendar(conn, reader, batch_size, cancel_event=cancel_event)
+
+        cal_date_bounds: tuple[str | None, str | None] = (None, None)
+        if "calendar_dates.txt" in members:
+            with _open("calendar_dates.txt") as reader:
+                cal_date_bounds = _load_calendar_dates(conn, reader, batch_size, cancel_event=cancel_event)
+
+        feed_info_row: dict[str, str] = {}
+        if "feed_info.txt" in members:
+            with _open("feed_info.txt") as reader:
+                feed_info_row = _load_feed_info(reader)
+
+        min_date, max_date = _resolve_feed_date_bounds(cal_bounds, cal_date_bounds, feed_info_row)
+        return agencies_summary, stop_times_count, min_date, max_date, feed_info_row
+
+    @staticmethod
+    def _finalize_sqlite_meta(
+        conn: sqlite3.Connection,
+        *,
+        feed_id: str,
+        download_info: dict[str, Any],
+        agencies_summary: list[dict[str, str]],
+        stop_times_count: int,
+        min_date: str | None,
+        max_date: str | None,
+        feed_info_row: dict[str, str],
+    ) -> dict[str, str]:
+        stops_count = int(conn.execute("SELECT COUNT(*) FROM stops").fetchone()[0])
+        routes_count = int(conn.execute("SELECT COUNT(*) FROM routes").fetchone()[0])
+        trips_count = int(conn.execute("SELECT COUNT(*) FROM trips").fetchone()[0])
+
+        now_iso = datetime.now(UTC).isoformat()
+        meta_dict: dict[str, str] = {
+            "schema_version": _SCHEMA_VERSION,
+            "feed_id": feed_id,
+            "checked_at": now_iso,
+            "downloaded_at": now_iso,
+            "etag": _sanitize_header_value(download_info.get("etag")) or "",
+            "last_modified": _sanitize_header_value(download_info.get("last_modified")) or "",
+            "final_url": download_info.get("final_url") or "",
+            "min_date": min_date or "",
+            "max_date": max_date or "",
+            "routes_count": str(routes_count),
+            "stops_count": str(stops_count),
+            "trips_count": str(trips_count),
+            "stop_times_count": str(stop_times_count),
+            "feed_publisher_name": feed_info_row.get("feed_publisher_name", ""),
+            "feed_version": feed_info_row.get("feed_version", ""),
+            "agencies_json": json.dumps(agencies_summary, ensure_ascii=False),
+        }
+        # Commit bulk load before switching PRAGMA synchronous=FULL, then commit meta durably.
+        conn.commit()
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.executemany(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            list(meta_dict.items()),
+        )
+        conn.commit()
+        return meta_dict
 
     def _build_sqlite_from_zip(
         self,
@@ -1065,14 +1365,15 @@ class GtfsEngine:
         zip_path: Path,
         final_db_path: Path,
         download_info: dict[str, Any],
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, str]:
         source = f"gtfs:{feed_id}"
-        max_uncompressed = self.MAX_UNCOMPRESSED_BYTES
-        batch_size = self.SQLITE_BATCH_SIZE
         tmp_db_path = final_db_path.parent / f"{feed_id}.{os.getpid()}.{uuid.uuid4().hex}.sqlite.tmp"
 
         conn: sqlite3.Connection | None = None
         try:
+            _check_cancelled(cancel_event)
             final_db_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 zf = zipfile.ZipFile(zip_path, "r")
@@ -1089,112 +1390,52 @@ class GtfsEngine:
                         source=source,
                         message=(f"GTFS archive for {feed_id!r} is missing required stops.txt or routes.txt."),
                     )
-                _validate_declared_sizes(members, max_uncompressed, source)
+                _validate_declared_sizes(members, self.MAX_UNCOMPRESSED_BYTES, source)
+                _check_cancelled(cancel_event)
 
                 conn = _open_sqlite(tmp_db_path, readonly=False)
                 conn.execute("PRAGMA synchronous=OFF")
                 conn.execute("PRAGMA temp_store=MEMORY")
                 _init_schema(conn)
 
-                total_decompressed = [0]
-
-                def _open(member_name: str) -> contextlib.AbstractContextManager[csv.DictReader[str]]:
-                    return _open_csv_member(
-                        zf,
-                        members[member_name],
-                        max_bytes=max_uncompressed,
-                        total_counter=total_decompressed,
-                        source=source,
-                    )
-
-                agencies_summary: list[dict[str, str]] = []
-                if "agency.txt" in members:
-                    with _open("agency.txt") as reader:
-                        agencies_summary = _load_agencies(reader)
-
-                with _open("stops.txt") as reader:
-                    _load_stops(conn, reader, batch_size)
-
-                with _open("routes.txt") as reader:
-                    _load_routes(conn, reader, batch_size)
-
-                if "trips.txt" in members:
-                    with _open("trips.txt") as reader:
-                        _load_trips(conn, reader, batch_size)
-
-                stop_times_count = 0
-                if "stop_times.txt" in members:
-                    with _open("stop_times.txt") as reader:
-                        stop_times_count = _load_stop_times(conn, reader, batch_size)
-
-                cal_bounds: tuple[str | None, str | None] = (None, None)
-                if "calendar.txt" in members:
-                    with _open("calendar.txt") as reader:
-                        cal_bounds = _load_calendar(conn, reader, batch_size)
-
-                cal_date_bounds: tuple[str | None, str | None] = (None, None)
-                if "calendar_dates.txt" in members:
-                    with _open("calendar_dates.txt") as reader:
-                        cal_date_bounds = _load_calendar_dates(conn, reader, batch_size)
-
-                feed_info_row: dict[str, str] = {}
-                if "feed_info.txt" in members:
-                    with _open("feed_info.txt") as reader:
-                        feed_info_row = _load_feed_info(reader)
-
-                min_date, max_date = _merge_date_bounds(cal_bounds, cal_date_bounds)
-                # Fallback to feed_info dates only if neither calendar nor calendar_dates yielded bounds
-                if min_date is None and _is_valid_ymd(feed_info_row.get("feed_start_date", "")):
-                    min_date = feed_info_row["feed_start_date"]
-                if max_date is None and _is_valid_ymd(feed_info_row.get("feed_end_date", "")):
-                    max_date = feed_info_row["feed_end_date"]
-
-                _create_indexes(conn)
-
-                stops_count = int(conn.execute("SELECT COUNT(*) FROM stops").fetchone()[0])
-                routes_count = int(conn.execute("SELECT COUNT(*) FROM routes").fetchone()[0])
-                trips_count = int(conn.execute("SELECT COUNT(*) FROM trips").fetchone()[0])
-
-                now_iso = datetime.now(UTC).isoformat()
-                meta_dict: dict[str, str] = {
-                    "schema_version": _SCHEMA_VERSION,
-                    "feed_id": feed_id,
-                    "checked_at": now_iso,
-                    "downloaded_at": now_iso,
-                    "etag": download_info.get("etag") or "",
-                    "last_modified": download_info.get("last_modified") or "",
-                    "final_url": download_info.get("final_url") or "",
-                    "min_date": min_date or "",
-                    "max_date": max_date or "",
-                    "routes_count": str(routes_count),
-                    "stops_count": str(stops_count),
-                    "trips_count": str(trips_count),
-                    "stop_times_count": str(stop_times_count),
-                    "feed_publisher_name": feed_info_row.get("feed_publisher_name", ""),
-                    "feed_version": feed_info_row.get("feed_version", ""),
-                    "agencies_json": json.dumps(agencies_summary, ensure_ascii=False),
-                }
-                # Commit bulk load before switching PRAGMA synchronous=FULL, then commit meta durably.
-                conn.commit()
-                conn.execute("PRAGMA synchronous=FULL")
-                conn.executemany(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                    list(meta_dict.items()),
+                agencies_summary, stop_times_count, min_date, max_date, feed_info_row = self._populate_sqlite_from_zip(
+                    conn,
+                    zf,
+                    members,
+                    source=source,
+                    cancel_event=cancel_event,
                 )
-                conn.commit()
+                _check_cancelled(cancel_event)
+                _create_indexes(conn)
+                _check_cancelled(cancel_event)
+                meta_dict = self._finalize_sqlite_meta(
+                    conn,
+                    feed_id=feed_id,
+                    download_info=download_info,
+                    agencies_summary=agencies_summary,
+                    stop_times_count=stop_times_count,
+                    min_date=min_date,
+                    max_date=max_date,
+                    feed_info_row=feed_info_row,
+                )
                 conn.close()
                 conn = None
 
+            _check_cancelled(cancel_event)
             os.replace(tmp_db_path, final_db_path)
+            _check_cancelled(cancel_event)
             self._write_meta_sidecar(final_db_path, meta_dict, source=source)
             return meta_dict
-        except UpstreamError:
+        except (UpstreamError, _BuildCancelled):
             raise
         except (
             sqlite3.Error,
             OSError,
             zipfile.BadZipFile,
+            zipfile.LargeZipFile,
             zlib.error,
+            lzma.LZMAError,
+            struct.error,
             csv.Error,
             EOFError,
             OverflowError,
@@ -1210,46 +1451,57 @@ class GtfsEngine:
                     conn.close()
             _unlink_quietly(tmp_db_path)
 
+    async def _run_build_cancellable(
+        self,
+        feed_id: str,
+        tmp_zip: Path,
+        db_path: Path,
+        download_info: dict[str, Any],
+    ) -> dict[str, str]:
+        cancel_event = threading.Event()
+        build_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._build_sqlite_from_zip,
+                feed_id,
+                tmp_zip,
+                db_path,
+                download_info,
+                cancel_event=cancel_event,
+            )
+        )
+        try:
+            return await asyncio.shield(build_task)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            while not build_task.done():
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(build_task)
+            with contextlib.suppress(Exception):
+                build_task.result()
+            raise
+
     async def ensure_feed(self, feed_id: str, *, refresh: bool = False) -> dict[str, Any]:
         """Ensure the GTFS feed SQLite cache is present and fresh, downloading/indexing lazily."""
         spec = self._get_spec(feed_id)
-        busone_hdrs: dict[str, str] = {}
-        if spec.requires_busone:
-            busone_hdrs = self.http.busone_headers()
-
+        busone_hdrs = self._http.busone_headers() if spec.requires_busone else {}
         source = f"gtfs:{spec.feed_id}"
         db_path = self._db_path(spec.feed_id)
+
         async with self._get_lock(spec.feed_id):
-            existing_meta = await asyncio.to_thread(self._read_meta, db_path)
-            compatible_meta = (
-                existing_meta
-                if existing_meta is not None and existing_meta.get("schema_version") == _SCHEMA_VERSION
-                else None
-            )
+            compatible_meta = await asyncio.to_thread(self._load_compatible_meta, db_path)
             if compatible_meta is not None and not refresh and self._is_fresh(compatible_meta):
                 return self._format_feed_status(spec, compatible_meta)
 
-            tmp_zip = self.http.config.cache_dir / f"{spec.feed_id}.{os.getpid()}.{uuid.uuid4().hex}.zip.tmp"
+            tmp_zip = self._http.config.cache_dir / f"{spec.feed_id}.{os.getpid()}.{uuid.uuid4().hex}.zip.tmp"
             try:
                 async with self._feed_file_lock(db_path, source=source):
-                    existing_meta = await asyncio.to_thread(self._read_meta, db_path)
-                    compatible_meta = (
-                        existing_meta
-                        if existing_meta is not None and existing_meta.get("schema_version") == _SCHEMA_VERSION
-                        else None
-                    )
+                    compatible_meta = await asyncio.to_thread(self._load_compatible_meta, db_path)
                     if compatible_meta is not None and not refresh and self._is_fresh(compatible_meta):
                         return self._format_feed_status(spec, compatible_meta)
 
-                    req_headers = dict(busone_hdrs)
-                    if compatible_meta is not None:
-                        if compatible_meta.get("etag"):
-                            req_headers["If-None-Match"] = compatible_meta["etag"]
-                        if compatible_meta.get("last_modified"):
-                            req_headers["If-Modified-Since"] = compatible_meta["last_modified"]
-
+                    req_headers = _build_conditional_headers(busone_hdrs, compatible_meta)
                     try:
-                        dl = await self.http.stream_to_file(
+                        dl = await self._http.stream_to_file(
                             spec.url,
                             tmp_zip,
                             source=source,
@@ -1276,16 +1528,11 @@ class GtfsEngine:
                             compatible_meta,
                             dl.get("etag"),
                             dl.get("last_modified"),
+                            source=source,
                         )
                         return self._format_feed_status(spec, updated_meta)
 
-                    built_meta = await asyncio.to_thread(
-                        self._build_sqlite_from_zip,
-                        spec.feed_id,
-                        tmp_zip,
-                        db_path,
-                        dl,
-                    )
+                    built_meta = await self._run_build_cancellable(spec.feed_id, tmp_zip, db_path, dl)
                     return self._format_feed_status(spec, built_meta)
             except UpstreamError as exc:
                 if compatible_meta is not None and not refresh:
@@ -1297,10 +1544,68 @@ class GtfsEngine:
                     return fallback
                 raise
             finally:
-                await asyncio.to_thread(_unlink_quietly, tmp_zip)
+                _unlink_quietly(tmp_zip)
 
     @staticmethod
+    def _format_and_score_stop_row(
+        row: sqlite3.Row,
+        *,
+        q_raw: str,
+        q_folded: str,
+        lat: float | None,
+        lon: float | None,
+        radius_km: float,
+    ) -> tuple[Any, dict[str, Any]] | None:
+        dist: float | None = None
+        if lat is not None and lon is not None:
+            s_lat = row["stop_lat"]
+            s_lon = row["stop_lon"]
+            if s_lat is None or s_lon is None:
+                return None
+            dist = haversine_km(lat, lon, float(s_lat), float(s_lon))
+            if dist > radius_km:
+                return None
+
+        item: dict[str, Any] = {
+            "stop_id": row["stop_id"],
+            "stop_name": row["stop_name"],
+            "lat": row["stop_lat"],
+            "lon": row["stop_lon"],
+            "location_type": row["location_type"],
+        }
+        if row["stop_code"]:
+            item["stop_code"] = row["stop_code"]
+        if row["parent_station"]:
+            item["parent_station"] = row["parent_station"]
+        if row["platform_code"]:
+            item["platform_code"] = row["platform_code"]
+        if dist is not None:
+            item["distance_km"] = round(dist, 3)
+
+        lt_rank = _location_type_rank(row["location_type"])
+        if dist is not None:
+            sort_key: Any = (dist, lt_rank, row["stop_name"])
+        elif q_folded:
+            exact_id = 0 if row["stop_id"] == q_raw else 1
+            exact_code = 0 if row["stop_code_folded"] and row["stop_code_folded"] == q_folded else 1
+            exact_name = 0 if row["stop_name_folded"] == q_folded else 1
+            prefix_match = 0 if row["stop_name_folded"].startswith(q_folded) else 1
+            sort_key = (
+                exact_id,
+                exact_code,
+                exact_name,
+                lt_rank,
+                prefix_match,
+                len(row["stop_name"]),
+                row["stop_id"],
+            )
+        else:
+            sort_key = (lt_rank, row["stop_name"], row["stop_id"])
+        return (sort_key, item)
+
+    @classmethod
     def _search_stops_sync(
+        cls,
         conn: sqlite3.Connection,
         q_raw: str,
         q_folded: str,
@@ -1308,77 +1613,37 @@ class GtfsEngine:
         lon: float | None,
         radius_km: float,
         limit: int,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], int]:
         sql = f"{_STOPS_SELECT} WHERE 1=1"
         params: list[Any] = []
         if q_folded:
             like_pat = f"%{_escape_like(q_folded)}%"
-            sql += " AND (stop_name_folded LIKE ? ESCAPE '\\' OR stop_id = ? OR LOWER(stop_code) = LOWER(?))"
-            params.extend([like_pat, q_raw, q_raw])
+            sql += " AND (stop_name_folded LIKE ? ESCAPE '\\' OR stop_id = ? OR stop_code_folded = ?)"
+            params.extend([like_pat, q_raw, q_folded])
 
         if lat is not None and lon is not None:
-            lat_delta = radius_km / 110.574
-            cos_lat = max(0.01, math.cos(math.radians(lat)))
-            lon_delta = radius_km / (111.320 * cos_lat)
-            sql += (
-                " AND stop_lat IS NOT NULL AND stop_lon IS NOT NULL "
-                "AND stop_lat BETWEEN ? AND ? AND stop_lon BETWEEN ? AND ?"
-            )
-            params.extend([lat - lat_delta, lat + lat_delta, lon - lon_delta, lon + lon_delta])
+            lat_min, lat_max, lon_bounds = _geo_bounding_box(lat, lon, radius_km)
+            sql += " AND stop_lat IS NOT NULL AND stop_lon IS NOT NULL AND stop_lat BETWEEN ? AND ?"
+            params.extend([lat_min, lat_max])
+            if lon_bounds is not None:
+                sql += " AND stop_lon BETWEEN ? AND ?"
+                params.extend([lon_bounds[0], lon_bounds[1]])
 
-        rows = conn.execute(sql, params).fetchall()
         scored: list[tuple[Any, dict[str, Any]]] = []
-        q_lower = q_raw.lower()
-        for row in rows:
-            dist: float | None = None
-            if lat is not None and lon is not None:
-                s_lat = row["stop_lat"]
-                s_lon = row["stop_lon"]
-                if s_lat is None or s_lon is None:
-                    continue
-                dist = haversine_km(lat, lon, float(s_lat), float(s_lon))
-                if dist > radius_km:
-                    continue
-
-            item: dict[str, Any] = {
-                "stop_id": row["stop_id"],
-                "stop_name": row["stop_name"],
-                "lat": row["stop_lat"],
-                "lon": row["stop_lon"],
-                "location_type": row["location_type"],
-            }
-            if row["stop_code"]:
-                item["stop_code"] = row["stop_code"]
-            if row["parent_station"]:
-                item["parent_station"] = row["parent_station"]
-            if row["platform_code"]:
-                item["platform_code"] = row["platform_code"]
-            if dist is not None:
-                item["distance_km"] = round(dist, 3)
-
-            lt_rank = _location_type_rank(row["location_type"])
-            if dist is not None:
-                sort_key: Any = (dist, lt_rank, row["stop_name"])
-            elif q_folded:
-                exact_id = 0 if row["stop_id"] == q_raw else 1
-                exact_code = 0 if row["stop_code"] and row["stop_code"].lower() == q_lower else 1
-                exact_name = 0 if row["stop_name_folded"] == q_folded else 1
-                prefix_match = 0 if row["stop_name_folded"].startswith(q_folded) else 1
-                sort_key = (
-                    exact_id,
-                    exact_code,
-                    exact_name,
-                    lt_rank,
-                    prefix_match,
-                    len(row["stop_name"]),
-                    row["stop_id"],
-                )
-            else:
-                sort_key = (lt_rank, row["stop_name"], row["stop_id"])
-            scored.append((sort_key, item))
+        for row in conn.execute(sql, params):
+            entry = cls._format_and_score_stop_row(
+                row,
+                q_raw=q_raw,
+                q_folded=q_folded,
+                lat=lat,
+                lon=lon,
+                radius_km=radius_km,
+            )
+            if entry is not None:
+                scored.append(entry)
 
         scored.sort(key=lambda pair: pair[0])
-        return [item for _, item in scored[:limit]]
+        return [item for _, item in scored[:limit]], len(scored)
 
     @staticmethod
     def _search_routes_sync(
@@ -1386,7 +1651,7 @@ class GtfsEngine:
         q_raw: str,
         q_folded: str,
         limit: int,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], int]:
         sql = (
             "SELECT route_id, route_id_folded, agency_id, route_short_name, "
             "route_short_name_folded, route_long_name, route_long_name_folded, "
@@ -1440,7 +1705,7 @@ class GtfsEngine:
             scored_routes.append((sort_key, item))
 
         scored_routes.sort(key=lambda pair: pair[0])
-        return [item for _, item in scored_routes[:limit]]
+        return [item for _, item in scored_routes[:limit]], len(scored_routes)
 
     def _search_sync(
         self,
@@ -1451,35 +1716,24 @@ class GtfsEngine:
         lon: float | None,
         radius_km: float,
         limit: int,
-    ) -> list[dict[str, Any]]:
-        conn: sqlite3.Connection | None = None
-        try:
-            conn = _open_sqlite(db_path, readonly=True)
-            conn.row_factory = sqlite3.Row
+        *,
+        source: str = "gtfs",
+    ) -> tuple[list[dict[str, Any]], int]:
+        with _readonly_query_db(db_path, source=source) as conn:
             q_raw = (query or "").strip()
             q_folded = fold_text(q_raw) if q_raw else ""
             if q_raw and not q_folded:
-                return []
+                return [], 0
             if kind == "stops":
                 return self._search_stops_sync(conn, q_raw, q_folded, lat, lon, radius_km, limit)
             return self._search_routes_sync(conn, q_raw, q_folded, limit)
-        except (sqlite3.Error, OSError) as exc:
-            raise UpstreamError(
-                source="gtfs",
-                message=f"Failed to query local GTFS SQLite cache ({db_path.name}): {exc}",
-                hint="Retry with refresh=True to rebuild the local GTFS cache.",
-            ) from exc
-        finally:
-            if conn is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.close()
 
     async def search(
         self,
         feed_id: str,
         *,
         kind: str = "stops",
-        query: str | None = None,
+        query: str | int | None = None,
         lat: float | None = None,
         lon: float | None = None,
         radius_km: float | None = None,
@@ -1490,38 +1744,42 @@ class GtfsEngine:
         norm_kind = (clean_str(kind) or "").lower()
         if norm_kind not in ("stops", "routes"):
             raise ValueError(f"Invalid search kind {kind!r}. Expected 'stops' or 'routes'.")
-        if query is not None and not isinstance(query, str):
-            raise ValueError(f"query must be a string or None, got {query!r}.")
-        coords = validate_coords(lat, lon, required=False)
-        valid_radius = validate_radius_km(radius_km, allow_zero=False)
-        if norm_kind == "routes" and (coords is not None or valid_radius is not None):
-            raise ValueError("lat/lon/radius_km proximity filtering applies only when kind='stops'.")
-        if norm_kind == "stops" and valid_radius is not None and coords is None:
-            raise ValueError("radius_km requires both lat and lon to be provided.")
-        effective_radius_km = valid_radius if valid_radius is not None else 1.0
+        normalized_query = normalize_str_or_int(query, name="query", required=False)
+        if norm_kind == "routes":
+            if lat is not None or lon is not None or radius_km is not None:
+                raise ValueError("lat/lon/radius_km proximity filtering applies only when kind='stops'.")
+            coords: tuple[float, float] | None = None
+            effective_radius_km = 1.0
+        else:
+            coords, validated_radius = validate_proximity(lat, lon, radius_km, default_radius_km=1.0)
+            effective_radius_km = validated_radius if validated_radius is not None else 1.0
         capped_limit = clamp_limit(limit, default=20, max_limit=100)
 
         spec = self._get_spec(feed_id)
+        source = f"gtfs:{spec.feed_id}"
         feed_meta = await self.ensure_feed(spec.feed_id, refresh=refresh)
         db_path = self._db_path(spec.feed_id)
         v_lat, v_lon = coords if coords is not None else (None, None)
 
-        results = await asyncio.to_thread(
+        results, total_matched = await asyncio.to_thread(
             self._search_sync,
             db_path,
             norm_kind,
-            query,
+            normalized_query,
             v_lat,
             v_lon,
             effective_radius_km,
             capped_limit,
+            source=source,
         )
         response: dict[str, Any] = {
+            "source": "gtfs",
             "feed_id": spec.feed_id,
             "feed_name": spec.name,
             "kind": norm_kind,
-            "query": query,
+            "query": normalized_query,
             "count": len(results),
+            "total_matched": total_matched,
             "results": results,
             "min_date": feed_meta.get("min_date"),
             "max_date": feed_meta.get("max_date"),
@@ -1535,6 +1793,8 @@ class GtfsEngine:
         self,
         conn: sqlite3.Connection,
         stop_query: str,
+        *,
+        source: str = "gtfs",
     ) -> tuple[sqlite3.Row, list[dict[str, Any]]]:
         """Resolve stop by: (1) stop_id, (2) stop_code, (3) exact folded name, (4) substring name."""
         raw = stop_query.strip()
@@ -1545,22 +1805,22 @@ class GtfsEngine:
         if row is not None:
             return row, []
 
-        # 2. Exact case-insensitive stop_code match
+        if not folded:
+            raise UpstreamError(
+                source=source,
+                message=f"Stop {stop_query!r} not found in GTFS feed.",
+                hint="Use gtfs_search(kind='stops') to discover valid stop names or stop_ids.",
+            )
+
+        # 2. Exact case- and accent-insensitive stop_code match
         code_rows = conn.execute(
-            f"{_STOPS_SELECT} WHERE stop_code != '' AND LOWER(stop_code) = LOWER(?) {_STOPS_ORDER_BY}",
-            (raw,),
+            f"{_STOPS_SELECT} WHERE stop_code_folded != '' AND stop_code_folded = ? {_STOPS_ORDER_BY}",
+            (folded,),
         ).fetchall()
         if code_rows:
             top = code_rows[0]
             candidates = self._build_candidate_stops(code_rows, top["stop_id"])
             return top, candidates
-
-        if not folded:
-            raise UpstreamError(
-                source="gtfs",
-                message=f"Stop {stop_query!r} not found in GTFS feed.",
-                hint="Use gtfs_search(kind='stops') to discover valid stop names or stop_ids.",
-            )
 
         # 3. Exact case-insensitive / accent-folded stop_name match (hub > stop/platform > entrance)
         exact_rows = conn.execute(
@@ -1594,7 +1854,7 @@ class GtfsEngine:
             return top, candidates
 
         raise UpstreamError(
-            source="gtfs",
+            source=source,
             message=f"Stop {stop_query!r} not found in GTFS feed.",
             hint="Use gtfs_search(kind='stops') to discover valid stop names or stop_ids.",
         )
@@ -1687,7 +1947,7 @@ class GtfsEngine:
     @staticmethod
     def _project_ephemeris_row(
         row: sqlite3.Row,
-        svc_date: date,
+        anchor_utc: datetime,
         svc_date_iso: str,
         win_start_utc: datetime,
         win_end_utc: datetime,
@@ -1701,15 +1961,17 @@ class GtfsEngine:
         else:
             return None
 
-        wall_dt = _wall_clock_dt(svc_date, event_sec)
-        wall_utc = wall_dt.astimezone(UTC)
+        wall_utc = anchor_utc + timedelta(seconds=event_sec)
         if not (win_start_utc <= wall_utc <= win_end_utc):
             return None
+        wall_dt = wall_utc.astimezone(ROME_TZ)
 
         stop_seq = int(row["stop_sequence"])
         dedup_key = (svc_date_iso, row["trip_id"], stop_seq, row["stop_id"], event_sec)
         arr_wall_time = (
-            _wall_clock_dt(svc_date, int(arr_sec_raw)).strftime("%H:%M:%S") if arr_sec_raw is not None else None
+            _wall_clock_from_anchor(anchor_utc, int(arr_sec_raw)).strftime("%H:%M:%S")
+            if arr_sec_raw is not None
+            else None
         )
         headsign = row["stop_headsign"] or row["trip_headsign"] or ""
         dep_item: dict[str, Any] = {
@@ -1741,6 +2003,49 @@ class GtfsEngine:
         sort_entry = (wall_utc, row["route_short_name"] or "", row["trip_id"], stop_seq, dep_item)
         return dedup_key, sort_entry
 
+    def _collect_ephemeris_entries(
+        self,
+        conn: sqlite3.Connection,
+        expanded_stop_ids: list[str],
+        slices: list[tuple[date, int, int]],
+        *,
+        route_filter_folded: str | None,
+        include_arrivals: bool,
+        win_start_utc: datetime,
+        win_end_utc: datetime,
+    ) -> list[tuple[datetime, str, str, int, dict[str, Any]]]:
+        seen_keys: set[tuple[str, str, int, str, int]] = set()
+        collected: list[tuple[datetime, str, str, int, dict[str, Any]]] = []
+        for svc_date, min_sec, max_sec in slices:
+            active_services = self._active_services_sync(conn, svc_date)
+            if not active_services:
+                continue
+            anchor_utc = _service_day_anchor_utc(svc_date)
+            svc_date_iso = svc_date.isoformat()
+
+            # Chunk expanded_stop_ids to stay far below SQLite parameter limits
+            for i in range(0, len(expanded_stop_ids), 500):
+                chunk = expanded_stop_ids[i : i + 500]
+                sql, params = self._build_ephemeris_query(
+                    chunk,
+                    min_sec,
+                    max_sec,
+                    include_arrivals=include_arrivals,
+                    route_filter_folded=route_filter_folded,
+                )
+                for row in conn.execute(sql, params):
+                    if row["service_id"] not in active_services:
+                        continue
+                    projected = self._project_ephemeris_row(row, anchor_utc, svc_date_iso, win_start_utc, win_end_utc)
+                    if projected is None:
+                        continue
+                    dedup_key, sort_entry = projected
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    collected.append(sort_entry)
+        return collected
+
     def _ephemeris_sync(
         self,
         db_path: Path,
@@ -1752,12 +2057,10 @@ class GtfsEngine:
         limit: int,
         *,
         include_arrivals: bool = False,
+        source: str = "gtfs",
     ) -> dict[str, Any]:
-        conn: sqlite3.Connection | None = None
-        try:
-            conn = _open_sqlite(db_path, readonly=True)
-            conn.row_factory = sqlite3.Row
-            matched_stop, candidate_stops = self._resolve_stop_sync(conn, stop_query)
+        with _readonly_query_db(db_path, source=source) as conn:
+            matched_stop, candidate_stops = self._resolve_stop_sync(conn, stop_query, source=source)
             matched_id = matched_stop["stop_id"]
 
             # Parent station expansion: include boarding child stops/stations (location_type 0 or 1 only)
@@ -1775,41 +2078,22 @@ class GtfsEngine:
             route_filter_folded = fold_text(route_raw) if route_raw is not None else None
             unmatchable_route = route_raw is not None and not route_filter_folded
 
-            seen_keys: set[tuple[str, str, int, str, int]] = set()
-            collected: list[tuple[datetime, str, str, int, dict[str, Any]]] = []
-
-            if not unmatchable_route:
-                for svc_date, min_sec, max_sec in slices:
-                    active_services = self._active_services_sync(conn, svc_date)
-                    if not active_services:
-                        continue
-                    svc_date_iso = svc_date.isoformat()
-
-                    # Chunk expanded_stop_ids to stay far below SQLite parameter limits
-                    for i in range(0, len(expanded_stop_ids), 500):
-                        chunk = expanded_stop_ids[i : i + 500]
-                        sql, params = self._build_ephemeris_query(
-                            chunk,
-                            min_sec,
-                            max_sec,
-                            include_arrivals=include_arrivals,
-                            route_filter_folded=route_filter_folded,
-                        )
-                        for row in conn.execute(sql, params):
-                            if row["service_id"] not in active_services:
-                                continue
-                            projected = self._project_ephemeris_row(
-                                row, svc_date, svc_date_iso, win_start_utc, win_end_utc
-                            )
-                            if projected is None:
-                                continue
-                            dedup_key, sort_entry = projected
-                            if dedup_key in seen_keys:
-                                continue
-                            seen_keys.add(dedup_key)
-                            collected.append(sort_entry)
+            collected = (
+                []
+                if unmatchable_route
+                else self._collect_ephemeris_entries(
+                    conn,
+                    expanded_stop_ids,
+                    slices,
+                    route_filter_folded=route_filter_folded,
+                    include_arrivals=include_arrivals,
+                    win_start_utc=win_start_utc,
+                    win_end_utc=win_end_utc,
+                )
+            )
 
             collected.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
+            total_matched = len(collected)
             departures = [entry[4] for entry in collected[:limit]]
 
             stop_summary: dict[str, Any] = {
@@ -1826,20 +2110,11 @@ class GtfsEngine:
             result: dict[str, Any] = {
                 "stop": stop_summary,
                 "departures": departures,
+                "total_matched": total_matched,
             }
             if candidate_stops:
                 result["candidate_stops"] = candidate_stops
             return result
-        except (sqlite3.Error, OSError) as exc:
-            raise UpstreamError(
-                source="gtfs",
-                message=f"Failed to query local GTFS SQLite cache ({db_path.name}): {exc}",
-                hint="Retry with refresh=True to rebuild the local GTFS cache.",
-            ) from exc
-        finally:
-            if conn is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.close()
 
     async def stop_ephemeris(
         self,
@@ -1855,23 +2130,8 @@ class GtfsEngine:
         refresh: bool = False,
     ) -> dict[str, Any]:
         """Compute scheduled departures at a stop with full GTFS calendar & overnight support."""
-        if isinstance(stop, bool):
-            raise ValueError("stop must be a non-empty stop_id, stop_code, or stop_name (not a boolean).")
-        if isinstance(stop, int):
-            stop_query = str(stop)
-        elif isinstance(stop, str):
-            stop_query = stop.strip()
-        else:
-            stop_query = ""
-        if not stop_query:
-            raise ValueError("stop must be a non-empty stop_id, stop_code, or stop_name.")
-
-        if isinstance(route_short_name, bool):
-            raise ValueError("route_short_name must be a string or integer, not a boolean.")
-        if route_short_name is not None and not isinstance(route_short_name, (str, int)):
-            raise ValueError(f"route_short_name must be a string or integer, got {route_short_name!r}.")
-        normalized_route = clean_str(route_short_name)
-
+        stop_query = normalize_str_or_int(stop, name="stop", required=True)
+        normalized_route = normalize_str_or_int(route_short_name, name="route_short_name", required=False)
         capped_limit = clamp_limit(limit, default=30, max_limit=200)
 
         now = rome_now()
@@ -1883,6 +2143,7 @@ class GtfsEngine:
         )
 
         spec = self._get_spec(feed_id)
+        source = f"gtfs:{spec.feed_id}"
         feed_meta = await self.ensure_feed(spec.feed_id, refresh=refresh)
         db_path = self._db_path(spec.feed_id)
 
@@ -1896,14 +2157,19 @@ class GtfsEngine:
             normalized_route,
             capped_limit,
             include_arrivals=include_arrivals,
+            source=source,
         )
 
         departures = computed["departures"]
+        target_iso = target_date.isoformat()
+        min_iso = _format_gtfs_date(feed_meta.get("min_date"))
+        max_iso = _format_gtfs_date(feed_meta.get("max_date"))
         response: dict[str, Any] = {
+            "source": "gtfs",
             "feed_id": spec.feed_id,
             "feed_name": spec.name,
             "stop": computed["stop"],
-            "date": target_date.isoformat(),
+            "date": target_iso,
             "window": {
                 "start_time": start_hhmm,
                 "end_time": end_hhmm,
@@ -1911,21 +2177,18 @@ class GtfsEngine:
             },
             "route_filter": normalized_route,
             "count": len(departures),
+            "total_matched": computed["total_matched"],
             "departures": departures,
-            "min_date": feed_meta.get("min_date"),
-            "max_date": feed_meta.get("max_date"),
+            "min_date": min_iso,
+            "max_date": max_iso,
             "attribution": spec.attribution,
         }
         if "candidate_stops" in computed:
             response["candidate_stops"] = computed["candidate_stops"]
 
-        target_ymd = _format_ymd(target_date)
-        min_ymd = feed_meta.get("min_date")
-        max_ymd = feed_meta.get("max_date")
-        if (min_ymd and target_ymd < min_ymd) or (max_ymd and target_ymd > max_ymd):
+        if (min_iso and target_iso < min_iso) or (max_iso and target_iso > max_iso):
             response["date_out_of_range_warning"] = (
-                f"Requested date {target_date.isoformat()} is outside feed calendar bounds "
-                f"[{_format_ymd_iso(min_ymd) or '?'} .. {_format_ymd_iso(max_ymd) or '?'}]."
+                f"Requested date {target_iso} is outside feed calendar bounds [{min_iso or '?'} .. {max_iso or '?'}]."
             )
 
         if "stale_cache_warning" in feed_meta:

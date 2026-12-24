@@ -1,28 +1,31 @@
-"""Shared internal parsing, validation, HTML stripping, and error formatting utilities."""
+"""Shared internal parsing, validation, HTML stripping, geo/time, and error utilities."""
 
 from __future__ import annotations
 
 import asyncio
 import math
 import re
+import unicodedata
 from collections.abc import Awaitable, Mapping
 from datetime import date, datetime
 from html.parser import HTMLParser
 from typing import Any, Literal, overload
+from zoneinfo import ZoneInfo
 
-from .config import ROME_TZ
-from .http_client import UpstreamError, rome_now
+ROME_TZ = ZoneInfo("Europe/Rome")
+_EARTH_RADIUS_KM = 6371.0088
 
-_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
-_BOOL_FALSE = frozenset({"0", "false", "no", "off", ""})
+TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 
 _ISO_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})", re.ASCII)
 _IT_DATE_RE = re.compile(r"(\d{2})/(\d{2})/(\d{4})", re.ASCII)
 _COMPACT_DATE_RE = re.compile(r"(\d{4})(\d{2})(\d{2})", re.ASCII)
 _TIME_HMS_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", re.ASCII)
+_SIGNED_INT_RE = re.compile(r"^[+-]?\d+$", re.ASCII)
 
-_WS_RE = re.compile(r"\s+")
-_SKIP_TAGS = frozenset({"script", "style"})
+WS_RE = re.compile(r"\s+")
+HTML_SKIP_TAGS = frozenset({"script", "style"})
 _BLOCK_TAGS = frozenset(
     {
         "p",
@@ -48,6 +51,69 @@ _BLOCK_TAGS = frozenset(
 )
 
 
+class UpstreamError(Exception):
+    """Structured error raised when an upstream transit data source fails or is disabled."""
+
+    def __init__(
+        self,
+        source: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+        hint: str | None = None,
+    ) -> None:
+        self.source = source
+        self.message = message
+        self.status_code = status_code
+        self.hint = hint
+        detail = f"[{source}] {message}"
+        if status_code is not None:
+            detail = f"[{source}] (HTTP {status_code}) {message}"
+        super().__init__(detail)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "error": self.message,
+            "source": self.source,
+        }
+        if self.status_code is not None:
+            payload["status_code"] = self.status_code
+        if self.hint is not None:
+            payload["hint"] = self.hint
+        return payload
+
+
+def rome_now() -> datetime:
+    """Return the current timezone-aware datetime in Europe/Rome."""
+    return datetime.now(ROME_TZ)
+
+
+def localize_rome(dt_naive: datetime, *, fold: int = 0) -> datetime:
+    """Attach or convert a ``datetime`` to ``Europe/Rome``."""
+    if dt_naive.tzinfo is not None:
+        return dt_naive.astimezone(ROME_TZ)
+    return dt_naive.replace(tzinfo=ROME_TZ, fold=fold)
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Calculate the great-circle distance in kilometers between two WGS84 coordinates."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = math.sin(d_phi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    a = min(1.0, max(0.0, a))
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+    return _EARTH_RADIUS_KM * c
+
+
+def fold_text(s: str) -> str:
+    """Accent-fold, lowercase, and collapse whitespace for Italian stop/station matching."""
+    decomposed = unicodedata.normalize("NFKD", s)
+    without_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(without_marks.casefold().split())
+
+
 class _HTMLStripper(HTMLParser):
     """Single-pass HTML-to-text parser that avoids double-unescaping entities."""
 
@@ -58,14 +124,14 @@ class _HTMLStripper(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lowered = tag.rsplit(":", 1)[-1].lower()
-        if lowered in _SKIP_TAGS:
+        if lowered in HTML_SKIP_TAGS:
             self._skip_depth += 1
         elif self._skip_depth == 0 and lowered in _BLOCK_TAGS:
             self.parts.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         lowered = tag.rsplit(":", 1)[-1].lower()
-        if lowered in _SKIP_TAGS:
+        if lowered in HTML_SKIP_TAGS:
             if self._skip_depth > 0:
                 self._skip_depth -= 1
         elif self._skip_depth == 0 and lowered in _BLOCK_TAGS:
@@ -103,6 +169,76 @@ def get_str_field(mapping: Mapping[str, Any], *keys: str) -> str | None:
             if cleaned is not None:
                 return cleaned
     return None
+
+
+def normalize_optional_str(value: Any, *, name: str) -> str | None:
+    """Validate and strip an optional string parameter, returning ``None`` when blank or ``None``."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string or None.")
+    cleaned = value.strip()
+    return cleaned or None
+
+
+@overload
+def normalize_str_or_int(
+    value: Any,
+    *,
+    name: str,
+    required: Literal[True] = True,
+    positive_int: bool = False,
+) -> str: ...
+
+
+@overload
+def normalize_str_or_int(
+    value: Any,
+    *,
+    name: str,
+    required: Literal[False],
+    positive_int: bool = False,
+) -> str | None: ...
+
+
+@overload
+def normalize_str_or_int(
+    value: Any,
+    *,
+    name: str,
+    required: bool,
+    positive_int: bool = False,
+) -> str | None: ...
+
+
+def normalize_str_or_int(
+    value: Any,
+    *,
+    name: str,
+    required: bool = True,
+    positive_int: bool = False,
+) -> str | None:
+    """Validate and normalize a string or integer identifier (rejecting booleans and non-positive ints)."""
+    if value is None:
+        if required:
+            raise ValueError(f"{name} must not be empty.")
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a string or integer, not bool.")
+    if isinstance(value, int):
+        if positive_int and value <= 0:
+            raise ValueError(f"{name} must be a positive integer.")
+        return str(value)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            if required:
+                raise ValueError(f"{name} must not be empty.")
+            return None
+        if positive_int and _SIGNED_INT_RE.fullmatch(cleaned) and int(cleaned) <= 0:
+            raise ValueError(f"{name} must be a positive integer.")
+        return cleaned
+    raise ValueError(f"{name} must be a string or integer.")
 
 
 def to_int(val: Any) -> int | None:
@@ -162,11 +298,22 @@ def to_bool(val: Any, *, default: bool = False) -> bool:
         return val != 0.0
     if isinstance(val, str):
         normalized = val.strip().lower()
-        if normalized in _BOOL_TRUE:
+        if normalized in TRUTHY_VALUES:
             return True
-        if normalized in _BOOL_FALSE:
+        if normalized == "" or normalized in FALSY_VALUES:
             return False
     return default
+
+
+def _validate_clamp_bounds(min_value: int, max_value: int, default: int) -> None:
+    if isinstance(min_value, bool) or not isinstance(min_value, int):
+        raise ValueError(f"min_value must be an integer, got {min_value!r}.")
+    if isinstance(max_value, bool) or not isinstance(max_value, int):
+        raise ValueError(f"max_value must be an integer, got {max_value!r}.")
+    if max_value < min_value:
+        raise ValueError(f"max_value ({max_value}) must be >= min_value ({min_value}).")
+    if isinstance(default, bool) or not isinstance(default, int):
+        raise ValueError(f"default must be an integer, got {default!r}.")
 
 
 def clamp_int(
@@ -176,17 +323,13 @@ def clamp_int(
     min_value: int = 1,
     max_value: int = 100,
     param_name: str = "limit",
+    allow_none: bool = True,
 ) -> int:
     """Validate and clamp an integer parameter to ``[min_value, max_value]``."""
-    if isinstance(min_value, bool) or not isinstance(min_value, int):
-        raise ValueError(f"min_value must be an integer, got {min_value!r}.")
-    if isinstance(max_value, bool) or not isinstance(max_value, int):
-        raise ValueError(f"max_value must be an integer, got {max_value!r}.")
-    if max_value < min_value:
-        raise ValueError(f"max_value ({max_value}) must be >= min_value ({min_value}).")
-    if isinstance(default, bool) or not isinstance(default, int):
-        raise ValueError(f"default must be an integer, got {default!r}.")
+    _validate_clamp_bounds(min_value, max_value, default)
     if value is None:
+        if not allow_none:
+            raise ValueError(f"{param_name} must be an integer, not None.")
         return max(min_value, min(default, max_value))
     if isinstance(value, bool):
         raise ValueError(f"{param_name} must be an integer, got boolean {value!r}.")
@@ -205,11 +348,24 @@ def clamp_int(
     return max(min_value, min(val, max_value))
 
 
-def clamp_limit(limit: int | str | None, *, default: int = 20, max_limit: int = 100) -> int:
+def clamp_limit(
+    limit: int | str | None,
+    *,
+    default: int = 20,
+    max_limit: int = 100,
+    allow_none: bool = True,
+) -> int:
     """Validate and clamp a limit integer to ``[1, max_limit]``."""
     if isinstance(max_limit, bool) or not isinstance(max_limit, int) or max_limit < 1:
         raise ValueError(f"max_limit must be >= 1, got {max_limit!r}.")
-    return clamp_int(limit, default=default, min_value=1, max_value=max_limit, param_name="limit")
+    return clamp_int(
+        limit,
+        default=default,
+        min_value=1,
+        max_value=max_limit,
+        param_name="limit",
+        allow_none=allow_none,
+    )
 
 
 def sanitize_coords(
@@ -344,6 +500,26 @@ def validate_radius_km(
     return val
 
 
+def validate_proximity(
+    lat: float | None,
+    lon: float | None,
+    radius_km: float | None,
+    *,
+    default_radius_km: float | None = None,
+    max_radius_km: float = 500.0,
+) -> tuple[tuple[float, float] | None, float | None]:
+    """Validate optional WGS84 coordinates paired with an optional search radius in kilometers."""
+    coords = validate_coords(lat, lon)
+    if coords is None:
+        if radius_km is not None:
+            raise ValueError("radius_km requires both lat and lon.")
+        return (None, None)
+    if radius_km is None:
+        return (coords, default_radius_km)
+    validated_radius = validate_radius_km(radius_km, max_km=max_radius_km, required=True)
+    return (coords, validated_radius)
+
+
 def parse_date_rome(date_str: str | None, *, accept_compact_ymd: bool = False) -> date | None:
     """Parse ``YYYY-MM-DD``, ``DD/MM/YYYY``, or optionally ``YYYYMMDD`` into a ``date``."""
     if date_str is None:
@@ -409,12 +585,7 @@ def parse_rome_datetime(
     accept_compact_ymd: bool = False,
 ) -> datetime:
     """Combine optional date and time strings into a timezone-aware ``Europe/Rome`` datetime."""
-    if now is None:
-        base = rome_now()
-    elif now.tzinfo is not None:
-        base = now.astimezone(ROME_TZ)
-    else:
-        base = now.replace(tzinfo=ROME_TZ)
+    base = rome_now() if now is None else localize_rome(now, fold=now.fold)
 
     parsed_date = parse_date_rome(date_str, accept_compact_ymd=accept_compact_ymd)
     parsed_time = parse_time_hms(time_str)
@@ -441,7 +612,7 @@ def strip_html(raw: str | None) -> str:
     parser = _HTMLStripper()
     parser.feed(raw)
     parser.close()
-    return _WS_RE.sub(" ", "".join(parser.parts)).strip()
+    return WS_RE.sub(" ", "".join(parser.parts)).strip()
 
 
 def format_error_dict(exc: Exception, *, default_source: str = "upstream") -> dict[str, Any]:
@@ -452,20 +623,33 @@ def format_error_dict(exc: Exception, *, default_source: str = "upstream") -> di
 
 
 __all__ = [
+    "FALSY_VALUES",
+    "HTML_SKIP_TAGS",
+    "ROME_TZ",
+    "TRUTHY_VALUES",
+    "WS_RE",
+    "UpstreamError",
     "clamp_int",
     "clamp_limit",
     "clean_str",
+    "fold_text",
     "format_error_dict",
     "gather_catching_exceptions",
     "get_str_field",
+    "haversine_km",
+    "localize_rome",
+    "normalize_optional_str",
+    "normalize_str_or_int",
     "parse_date_rome",
     "parse_rome_datetime",
     "parse_time_hms",
+    "rome_now",
     "sanitize_coords",
     "strip_html",
     "to_bool",
     "to_float",
     "to_int",
     "validate_coords",
+    "validate_proximity",
     "validate_radius_km",
 ]

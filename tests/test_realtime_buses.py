@@ -145,12 +145,15 @@ class TestBusOneRealtime:
 
             # 1. Both feeds, unfiltered — feed_timestamps coerced to int
             res = await client.get_bus_realtime("brescia")
+            assert res["source"] == "busone"
             assert res["operator"] == "brescia"
             assert res["commercial_allowed"] is False
             assert "BusOne" in res["attribution"]
             assert len(res["trip_updates"]) == 2
             assert len(res["vehicle_positions"]) == 2
+            assert res["count"] == {"trip_updates": 2, "vehicle_positions": 2}
             assert res["total_matched"] == {"trip_updates": 2, "vehicle_positions": 2}
+            assert res["errors"] == []
             assert res["feed_timestamps"] == {
                 "trip_updates": 1735042500,
                 "vehicle_positions": 1735042501,
@@ -166,10 +169,13 @@ class TestBusOneRealtime:
             res_route = await client.get_bus_realtime("brescia", route_id="linea_1")
             assert [t["trip_id"] for t in res_route["trip_updates"]] == ["TRIP_101"]
             assert [v["trip_id"] for v in res_route["vehicle_positions"]] == ["TRIP_101"]
+            assert res_route["count"] == {"trip_updates": 1, "vehicle_positions": 1}
 
             # 3. Filter by stop_id
             res_stop = await client.get_bus_realtime("brescia", data_type="trip_updates", stop_id="stop_b")
             assert "vehicle_positions" not in res_stop
+            assert res_stop["count"] == {"trip_updates": 1}
+            assert res_stop["errors"] == []
             assert [t["trip_id"] for t in res_stop["trip_updates"]] == ["TRIP_101"]
             assert [s["stop_id"] for s in res_stop["trip_updates"][0]["stop_time_updates"]] == ["STOP_B"]
 
@@ -188,6 +194,8 @@ class TestBusOneRealtime:
             )
             assert "trip_updates" not in res_near
             assert "note" not in res_near
+            assert res_near["count"] == {"vehicle_positions": 1}
+            assert res_near["errors"] == []
             assert len(res_near["vehicle_positions"]) == 1
             assert res_near["vehicle_positions"][0]["vehicle_id"] == "BUS-42"
             assert res_near["vehicle_positions"][0]["distance_km"] == pytest.approx(0.0, abs=0.01)
@@ -201,6 +209,7 @@ class TestBusOneRealtime:
                 radius_km=2.0,
             )
             assert res_both_near["note"] == ("Proximity filter (lat/lon/radius_km) applies to vehicle_positions only.")
+            assert res_both_near["count"] == {"trip_updates": 2, "vehicle_positions": 1}
             assert len(res_both_near["vehicle_positions"]) == 1
             assert len(res_both_near["trip_updates"]) == 2
 
@@ -213,58 +222,84 @@ class TestBusOneRealtime:
                 radius_km=50.0,
                 limit=1,
             )
+            assert res_sorted["count"] == {"vehicle_positions": 1}
             assert res_sorted["total_matched"] == {"vehicle_positions": 2}
             assert len(res_sorted["vehicle_positions"]) == 1
             assert res_sorted["vehicle_positions"][0]["vehicle_id"] == "BUS-42"
 
-    async def test_busone_input_validation_raises_value_error(self, tmp_path: Path) -> None:
+    async def test_busone_proximity_without_radius_sorts_all_vehicles_nearest_first(self, tmp_path: Path) -> None:
+        vehicle_positions_payload: dict[str, Any] = {
+            "header": {"timestamp": 1735042501},
+            "entity": [
+                {
+                    "id": "vp-far",
+                    "vehicle": {
+                        "trip": {"trip_id": "TRIP_202", "route_id": "BS_LINEA_2"},
+                        "vehicle": {"id": "BUS-99", "label": "99"},
+                        "position": {"latitude": 45.6000, "longitude": 10.3000},
+                    },
+                },
+                {
+                    "id": "vp-near",
+                    "vehicle": {
+                        "trip": {"trip_id": "TRIP_101", "route_id": "BS_LINEA_1"},
+                        "vehicle": {"id": "BUS-42", "label": "42"},
+                        "position": {"latitude": 45.5416, "longitude": 10.2118},
+                    },
+                },
+            ],
+        }
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, json=vehicle_positions_payload))
+        ) as raw:
+            client = RealtimeBusesClient(HttpClient(_make_config(tmp_path), client=raw))
+            res = await client.get_bus_realtime(
+                "brescia",
+                data_type="vehicle_positions",
+                lat=45.5416,
+                lon=10.2118,
+            )
+            assert res["source"] == "busone"
+            assert res["count"] == {"vehicle_positions": 2}
+            assert res["total_matched"] == {"vehicle_positions": 2}
+            assert res["errors"] == []
+            assert [v["vehicle_id"] for v in res["vehicle_positions"]] == ["BUS-42", "BUS-99"]
+            assert res["vehicle_positions"][0]["distance_km"] == pytest.approx(0.0, abs=0.01)
+            assert res["vehicle_positions"][1]["distance_km"] == pytest.approx(9.45, abs=0.2)
+            assert res["vehicle_positions"][1]["distance_km"] > 1.0
+
+    @pytest.mark.parametrize(
+        ("operator", "kwargs", "match"),
+        [
+            ("trenitalia", {}, r"Unknown BusOne Lombardia bus operator.*arriva.*asf"),
+            ("arriva", {"data_type": "alerts"}, "Invalid data_type"),
+            ("arriva", {"lat": 45.5}, "provided together"),
+            ("arriva", {"lon": 9.5}, "provided together"),
+            ("arriva", {"lat": float("nan"), "lon": 9.5}, "finite"),
+            ("arriva", {"lat": 45.5, "lon": float("inf")}, "finite"),
+            ("arriva", {"lat": 95.0, "lon": 9.5}, "lat must be between -90 and 90"),
+            ("arriva", {"lat": 45.5, "lon": -185.0}, "lon must be between -180 and 180"),
+            ("arriva", {"radius_km": 5.0}, "radius_km requires both lat and lon"),
+            ("arriva", {"lat": 45.5, "lon": 9.5, "radius_km": float("nan")}, "finite"),
+            ("arriva", {"lat": 45.5, "lon": 9.5, "radius_km": float("inf")}, "finite"),
+            ("arriva", {"lat": 45.5, "lon": 9.5, "radius_km": 0.0}, "> 0"),
+            ("arriva", {"lat": 45.5, "lon": 9.5, "radius_km": -2.0}, "> 0"),
+            ("arriva", {"lat": 45.5, "lon": 9.5, "radius_km": 600.0}, r"<= 500\.0"),
+            ("arriva", {"limit": True}, "boolean"),
+        ],
+    )
+    async def test_busone_input_validation_raises_value_error(
+        self,
+        tmp_path: Path,
+        operator: str,
+        kwargs: dict[str, Any],
+        match: str,
+    ) -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))) as raw:
             client = RealtimeBusesClient(HttpClient(_make_config(tmp_path), client=raw))
-
-            with pytest.raises(ValueError, match=r"Unknown BusOne Lombardia bus operator.*arriva.*asf"):
-                await client.get_bus_realtime("trenitalia")
-
-            with pytest.raises(ValueError, match="Invalid data_type"):
-                await client.get_bus_realtime("arriva", data_type="alerts")
-
-            with pytest.raises(ValueError, match="provided together"):
-                await client.get_bus_realtime("arriva", lat=45.5)
-
-            with pytest.raises(ValueError, match="provided together"):
-                await client.get_bus_realtime("arriva", lon=9.5)
-
-            with pytest.raises(ValueError, match="finite"):
-                await client.get_bus_realtime("arriva", lat=float("nan"), lon=9.5)
-
-            with pytest.raises(ValueError, match="finite"):
-                await client.get_bus_realtime("arriva", lat=45.5, lon=float("inf"))
-
-            with pytest.raises(ValueError, match="lat must be between -90 and 90"):
-                await client.get_bus_realtime("arriva", lat=95.0, lon=9.5)
-
-            with pytest.raises(ValueError, match="lon must be between -180 and 180"):
-                await client.get_bus_realtime("arriva", lat=45.5, lon=-185.0)
-
-            with pytest.raises(ValueError, match="radius_km requires both lat and lon"):
-                await client.get_bus_realtime("arriva", radius_km=5.0)
-
-            with pytest.raises(ValueError, match="finite"):
-                await client.get_bus_realtime("arriva", lat=45.5, lon=9.5, radius_km=float("nan"))
-
-            with pytest.raises(ValueError, match="finite"):
-                await client.get_bus_realtime("arriva", lat=45.5, lon=9.5, radius_km=float("inf"))
-
-            with pytest.raises(ValueError, match="> 0"):
-                await client.get_bus_realtime("arriva", lat=45.5, lon=9.5, radius_km=0.0)
-
-            with pytest.raises(ValueError, match="> 0"):
-                await client.get_bus_realtime("arriva", lat=45.5, lon=9.5, radius_km=-2.0)
-
-            with pytest.raises(ValueError, match=r"<= 500\.0"):
-                await client.get_bus_realtime("arriva", lat=45.5, lon=9.5, radius_km=600.0)
-
-            with pytest.raises(ValueError, match="boolean"):
-                await client.get_bus_realtime("arriva", limit=True)
+            with pytest.raises(ValueError, match=match):
+                await client.get_bus_realtime(operator, **kwargs)
 
     async def test_busone_disabled_raises_structured_error(self, tmp_path: Path) -> None:
         called = False
@@ -974,7 +1009,7 @@ class TestApamRealtime:
             assert res["stop"]["lat"] == pytest.approx(45.1578)
             assert res["stop"]["lon"] == pytest.approx(10.7825)
             assert "lng" not in res["stop"]
-            assert res["date"] == "24/12/2026"
+            assert res["date"] == "2026-12-24"
             assert res["time"] == "15:05"
             assert len(res["candidate_stops"]) == 2
             assert res["count"] == 1
@@ -1033,14 +1068,15 @@ class TestApamRealtime:
             client = RealtimeBusesClient(HttpClient(_make_config(tmp_path), client=raw))
 
             res_iso = await client.get_apam_realtime("MN001", date="2026-12-24", time="14:30:00")
-            assert res_iso["date"] == "24/12/2026"
+            assert res_iso["date"] == "2026-12-24"
             assert res_iso["time"] == "14:30"
             assert captured_params[-1]["date"] == "24/12/2026"
             assert captured_params[-1]["time"] == "14:30"
 
             res_it = await client.get_apam_realtime("MN001", date="24/12/2026", time="09:05")
-            assert res_it["date"] == "24/12/2026"
+            assert res_it["date"] == "2026-12-24"
             assert res_it["time"] == "09:05"
+            assert captured_params[-1]["date"] == "24/12/2026"
 
             calls_before = len(captured_params)
             for bad_date in ("24-12-2026", "2026-02-30", "not-a-date"):
@@ -1667,11 +1703,11 @@ class TestBikeMiStations:
             with pytest.raises(ValueError, match="radius_km requires both lat and lon"):
                 await client.get_bikemi_stations(query="Duomo", radius_km=0.5)
             with pytest.raises(ValueError, match="finite"):
-                await client.get_bikemi_stations(radius_km=float("inf"))
+                await client.get_bikemi_stations(lat=45.46, lon=9.19, radius_km=float("inf"))
             with pytest.raises(ValueError, match="> 0"):
-                await client.get_bikemi_stations(radius_km=0.0)
+                await client.get_bikemi_stations(lat=45.46, lon=9.19, radius_km=0.0)
             with pytest.raises(ValueError, match=r"<= 500\.0"):
-                await client.get_bikemi_stations(radius_km=501.0)
+                await client.get_bikemi_stations(lat=45.46, lon=9.19, radius_km=501.0)
 
     async def test_bikemi_malformed_payload_missing_status_zero_coords_and_unrounded_sort(self, tmp_path: Path) -> None:
         # 1. stations: null raises UpstreamError("bikemi")
@@ -1838,7 +1874,7 @@ class TestBikeMiStations:
             res_near = await client.get_bikemi_stations(lat=0.0, lon=0.0, radius_km=2.0)
             assert [s["station_id"] for s in res_near["stations"]] == ["S_DUP"]
 
-    async def test_direct_caller_non_str_filters_rejected_upfront_without_io(self, tmp_path: Path) -> None:
+    async def test_direct_caller_invalid_filter_types_rejected_upfront_without_io(self, tmp_path: Path) -> None:
         calls = 0
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -1847,16 +1883,297 @@ class TestBikeMiStations:
             return httpx.Response(500)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            client = RealtimeBusesClient(HttpClient(_make_config(tmp_path), client=raw))
+            http = HttpClient(_make_config(tmp_path), client=raw)
+            client = RealtimeBusesClient(http)
+            assert client._http is http
 
-            for bad_val in (123, True, ["1"]):
-                with pytest.raises(ValueError, match="query must be a string or None"):
+            for bad_val in (True, False, 1.5, ["1"]):
+                with pytest.raises(ValueError, match="query must be a string or integer"):
                     await client.get_bikemi_stations(query=bad_val)  # type: ignore[arg-type]
-                with pytest.raises(ValueError, match="route_id must be a string or None"):
+                with pytest.raises(ValueError, match="route_id must be a string or integer"):
                     await client.get_bus_realtime("brescia", route_id=bad_val)  # type: ignore[arg-type]
-                with pytest.raises(ValueError, match="stop_id must be a string or None"):
+                with pytest.raises(ValueError, match="stop_id must be a string or integer"):
                     await client.get_bus_realtime("brescia", stop_id=bad_val)  # type: ignore[arg-type]
-                with pytest.raises(ValueError, match="trip_id must be a string or None"):
+                with pytest.raises(ValueError, match="trip_id must be a string or integer"):
                     await client.get_bus_realtime("brescia", trip_id=bad_val)  # type: ignore[arg-type]
+                with pytest.raises(ValueError, match="stop must be a string or integer"):
+                    await client.get_apam_realtime(bad_val)  # type: ignore[arg-type]
 
             assert calls == 0
+
+    async def test_widened_int_identifiers_accepted_across_bus_apam_and_bikemi(self, tmp_path: Path) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "trip-updates.json" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "entity": [
+                            {
+                                "id": "tu-1",
+                                "trip_update": {
+                                    "trip": {"trip_id": "202", "route_id": "42"},
+                                    "delay": 60,
+                                    "stop_time_update": [{"stop_id": "100", "arrival": {"delay": 60}}],
+                                },
+                            }
+                        ]
+                    },
+                )
+            if "vehicle-positions.json" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "entity": [
+                            {
+                                "id": "vp-1",
+                                "vehicle": {
+                                    "trip": {"trip_id": "202", "route_id": "42"},
+                                    "vehicle": {"id": "V42"},
+                                    "stop_id": "100",
+                                    "position": {"latitude": 45.54, "longitude": 10.21},
+                                },
+                            }
+                        ]
+                    },
+                )
+            if request.url.path == "/it/autocomplete-stop":
+                assert request.url.params["string"] == "123"
+                return httpx.Response(
+                    200,
+                    json={"results": [{"code": "123", "name": "Fermata 123", "lat": 45.15, "lng": 10.78}]},
+                )
+            if request.url.path == "/it/mappa/get-incoming-trips":
+                assert request.url.params["stopCode"] == "123"
+                return httpx.Response(200, json=[])
+            if request.url.path.endswith("/station_information.json"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "stations": [
+                                {
+                                    "station_id": "1",
+                                    "name": "Duomo",
+                                    "address": "Piazza Duomo",
+                                    "lat": 45.46,
+                                    "lon": 9.19,
+                                },
+                                {
+                                    "station_id": "2",
+                                    "name": "Loreto",
+                                    "address": "Piazzale Loreto",
+                                    "lat": 45.48,
+                                    "lon": 9.21,
+                                },
+                            ]
+                        }
+                    },
+                )
+            if request.url.path.endswith("/station_status.json"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "last_updated": 1735042500,
+                        "data": {
+                            "stations": [
+                                {
+                                    "station_id": "1",
+                                    "num_bikes_available": 5,
+                                    "num_docks_available": 10,
+                                    "is_renting": True,
+                                    "is_returning": True,
+                                }
+                            ]
+                        },
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = RealtimeBusesClient(HttpClient(_make_config(tmp_path), client=raw))
+
+            res_bus = await client.get_bus_realtime("brescia", route_id=42, stop_id=100, trip_id=202)
+            assert res_bus["count"] == {"trip_updates": 1, "vehicle_positions": 1}
+            assert res_bus["trip_updates"][0]["route_id"] == "42"
+
+            res_apam = await client.get_apam_realtime(123, date="2026-12-24", time="14:00")
+            assert res_apam["stop"]["code"] == "123"
+            assert res_apam["date"] == "2026-12-24"
+
+            res_bikemi = await client.get_bikemi_stations(query=1)
+            assert res_bikemi["count"] == 1
+            assert res_bikemi["stations"][0]["station_id"] == "1"
+
+    async def test_transient_malformed_bikemi_and_apam_payloads_do_not_poison_cache(self, tmp_path: Path) -> None:
+        bikemi_info_calls = 0
+        bikemi_status_calls = 0
+        apam_ac_calls = 0
+        apam_trips_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal bikemi_info_calls, bikemi_status_calls, apam_ac_calls, apam_trips_calls
+            if request.url.path.endswith("/station_information.json"):
+                bikemi_info_calls += 1
+                if bikemi_info_calls == 1:
+                    return httpx.Response(200, json={"error": "upstream maintenance"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "stations": [
+                                {
+                                    "station_id": "1",
+                                    "name": "Duomo",
+                                    "address": "Piazza Duomo",
+                                    "lat": 45.46,
+                                    "lon": 9.19,
+                                }
+                            ]
+                        }
+                    },
+                )
+            if request.url.path.endswith("/station_status.json"):
+                bikemi_status_calls += 1
+                if bikemi_status_calls <= 2:
+                    return httpx.Response(200, json={"data": {"stations": "corrupted"}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "last_updated": 1735042500,
+                        "data": {
+                            "stations": [
+                                {
+                                    "station_id": "1",
+                                    "num_bikes_available": 3,
+                                    "num_docks_available": 7,
+                                    "is_renting": True,
+                                    "is_returning": True,
+                                }
+                            ]
+                        },
+                    },
+                )
+            if request.url.path == "/it/autocomplete-stop":
+                apam_ac_calls += 1
+                if apam_ac_calls == 1:
+                    return httpx.Response(200, json={"error": "maintenance"})
+                return httpx.Response(
+                    200,
+                    json={"results": [{"code": "MN001", "name": "Mantova FS", "lat": 45.15, "lng": 10.78}]},
+                )
+            if request.url.path == "/it/mappa/get-incoming-trips":
+                apam_trips_calls += 1
+                if apam_trips_calls == 1:
+                    return httpx.Response(200, json={"trips": "error"})
+                if apam_trips_calls == 2:
+                    return httpx.Response(200, json={"data": {"error": "maintenance"}})
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "tripid": "APAM_RECOVERED",
+                            "routeShortName": "4C",
+                            "arrivalTime": {"h": 0, "i": 10, "s": 0},
+                        }
+                    ],
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = RealtimeBusesClient(HttpClient(_make_config(tmp_path), client=raw))
+
+            # 1. BikeMi: malformed station_information fails without poisoning 3600s cache
+            with pytest.raises(UpstreamError) as exc_info:
+                await client.get_bikemi_stations()
+            assert exc_info.value.source == "bikemi"
+            assert bikemi_info_calls == 1
+
+            # 2. BikeMi: malformed station_status on 2nd call fails without poisoning 30s cache
+            with pytest.raises(UpstreamError) as exc_status:
+                await client.get_bikemi_stations()
+            assert exc_status.value.source == "bikemi"
+            assert bikemi_info_calls == 2
+            assert bikemi_status_calls == 2
+
+            # 3. BikeMi: 3rd call reuses cached valid info, refetches valid status, and succeeds
+            res_bikemi = await client.get_bikemi_stations()
+            assert res_bikemi["count"] == 1
+            assert res_bikemi["stations"][0]["station_id"] == "1"
+            assert bikemi_info_calls == 2
+            assert bikemi_status_calls == 3
+
+            # 4. APAM autocomplete: malformed error dict raises UpstreamError without poisoning 300s cache
+            with pytest.raises(UpstreamError) as exc_ac:
+                await client.get_apam_realtime("Mantova", date="2026-12-24", time="14:00")
+            assert exc_ac.value.source == "apam"
+            assert apam_ac_calls == 1
+
+            # 5. APAM incoming trips: malformed {"trips": "error"} and {"data": {"error": "maintenance"}} raise
+            #    UpstreamError without poisoning 15s cache, then 3rd call succeeds
+            with pytest.raises(UpstreamError, match="trips") as exc_trips_1:
+                await client.get_apam_realtime("Mantova", date="2026-12-24", time="14:00")
+            assert exc_trips_1.value.source == "apam"
+            assert apam_ac_calls == 2
+            assert apam_trips_calls == 1
+
+            with pytest.raises(UpstreamError, match="data") as exc_trips_2:
+                await client.get_apam_realtime("Mantova", date="2026-12-24", time="14:00")
+            assert exc_trips_2.value.source == "apam"
+            assert apam_ac_calls == 2
+            assert apam_trips_calls == 2
+
+            res_apam = await client.get_apam_realtime("Mantova", date="2026-12-24", time="14:00")
+            assert res_apam["count"] == 1
+            assert res_apam["incoming_trips"][0]["trip_id"] == "APAM_RECOVERED"
+            assert apam_trips_calls == 3
+
+    async def test_apam_unrecognized_mapping_raises_and_is_not_cached(self, tmp_path: Path) -> None:
+        trips_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal trips_calls
+            if request.url.path == "/it/autocomplete-stop":
+                return httpx.Response(
+                    200,
+                    json={"results": [{"code": "MN001", "name": "Mantova FS", "lat": 45.15, "lng": 10.78}]},
+                )
+            if request.url.path == "/it/mappa/get-incoming-trips":
+                trips_calls += 1
+                if trips_calls == 1:
+                    return httpx.Response(200, json={"error": "maintenance"})
+                if trips_calls == 2:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "results": [
+                                {
+                                    "tripid": "APAM_OK",
+                                    "routeShortName": "4C",
+                                    "arrivalTime": {"h": 0, "i": 5, "s": 0},
+                                }
+                            ]
+                        },
+                    )
+                return httpx.Response(200, json={"results": None})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = RealtimeBusesClient(HttpClient(_make_config(tmp_path), client=raw))
+
+            with pytest.raises(UpstreamError, match="Unexpected APAM incoming trips response format") as exc_info:
+                await client.get_apam_realtime("Mantova", date="2026-12-24", time="14:00")
+            assert exc_info.value.source == "apam"
+            assert trips_calls == 1
+
+            # Next call must refetch (error mapping was NOT cached) and succeed
+            res = await client.get_apam_realtime("Mantova", date="2026-12-24", time="14:00")
+            assert trips_calls == 2
+            assert res["count"] == 1
+            assert res["incoming_trips"][0]["trip_id"] == "APAM_OK"
+
+            # Recognized key with value None still returns empty list cleanly
+            res_empty = await client.get_apam_realtime("Mantova", date="2026-12-24", time="14:05")
+            assert trips_calls == 3
+            assert res_empty["count"] == 0
+            assert res_empty["incoming_trips"] == []

@@ -8,21 +8,26 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ._utils import (
+    ROME_TZ,
+    UpstreamError,
     clamp_limit,
     clean_str,
+    fold_text,
     format_error_dict,
     gather_catching_exceptions,
     get_str_field,
+    haversine_km,
+    normalize_str_or_int,
     parse_rome_datetime,
+    rome_now,
     sanitize_coords,
     to_bool,
     to_float,
     to_int,
-    validate_coords,
-    validate_radius_km,
+    validate_proximity,
 )
-from .config import BUSONE_RT_FEEDS, ROME_TZ, BusOneRtFeedSpec
-from .http_client import HttpClient, UpstreamError, fold_text, haversine_km, rome_now
+from .config import BUSONE_RT_FEEDS, BusOneRtFeedSpec
+from .http_client import HttpClient
 
 APAM_AUTOCOMPLETE_URL = "https://www.apam.it/it/autocomplete-stop"
 APAM_INCOMING_TRIPS_URL = "https://www.apam.it/it/mappa/get-incoming-trips"
@@ -34,15 +39,8 @@ MAX_STOP_UPDATES_SINGLE_TRIP = 200
 
 _VALID_BUSONE_DATA_TYPES = ("both", "trip_updates", "vehicle_positions")
 _APAM_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
-
-
-def _normalize_optional_filter(value: Any, name: str) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError(f"{name} must be a string or None, got {value!r}.")
-    cleaned = value.strip()
-    return cleaned.casefold() if cleaned else None
+_APAM_AUTOCOMPLETE_LIST_KEYS = ("results", "data", "stops", "items")
+_APAM_TRIPS_LIST_KEYS = ("trips", "results", "data", "incomingTrips")
 
 
 def _get_field(mapping: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
@@ -117,6 +115,10 @@ def _validate_busone_payload(payload: Any, *, source: str) -> Mapping[str, Any]:
     return payload
 
 
+def _check_busone_payload(payload: Any, *, source: str) -> None:
+    _validate_busone_payload(payload, source=source)
+
+
 def _parse_apam_wait_seconds(arrival_raw: Any) -> int | None:
     """Parse an APAM PHP DateInterval mapping ({d, h, i, s, invert}) into non-negative total seconds."""
     if not isinstance(arrival_raw, Mapping):
@@ -159,32 +161,65 @@ def _sanitize_bikemi_vehicle_types(raw: Any) -> list[dict[str, Any]]:
     return normalized
 
 
-def _extract_apam_trips(incoming_raw: Any) -> list[Mapping[str, Any]]:
-    """Extract flat trip dicts from APAM responses (both route-group buckets and flat lists)."""
-    candidates: list[Any]
-    if isinstance(incoming_raw, list):
-        candidates = incoming_raw
-    elif isinstance(incoming_raw, Mapping):
-        extracted = _first_list_field(incoming_raw, "trips", "results", "data", "incomingTrips")
+def _extract_apam_autocomplete_candidates(payload: Any) -> list[Any]:
+    """Validate and extract the raw stop candidate list from an APAM autocomplete payload."""
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, Mapping):
+        extracted = _first_list_field(payload, *_APAM_AUTOCOMPLETE_LIST_KEYS)
         if extracted is not None:
-            candidates = list(extracted)
-        elif "results" in incoming_raw and incoming_raw["results"] is not None:
-            raise UpstreamError(
-                source="apam",
-                message="Unexpected non-list 'results' field in APAM incoming trips response.",
-            )
-        else:
-            candidates = []
-    else:
+            return extracted
+        for key in _APAM_AUTOCOMPLETE_LIST_KEYS:
+            if key in payload and payload[key] is not None:
+                raise UpstreamError(
+                    source="apam",
+                    message=f"Unexpected non-list '{key}' field in APAM autocomplete response.",
+                )
         raise UpstreamError(
             source="apam",
-            message="Unexpected APAM incoming trips response format.",
+            message="Unexpected APAM autocomplete response format.",
         )
+    raise UpstreamError(
+        source="apam",
+        message="Unexpected APAM autocomplete response format.",
+    )
 
-    has_buckets = any(isinstance(item, Mapping) and isinstance(item.get("trips"), list) for item in candidates)
-    if not has_buckets:
-        return [item for item in candidates if isinstance(item, Mapping)]
 
+def _validate_apam_autocomplete_payload(payload: Any) -> None:
+    _extract_apam_autocomplete_candidates(payload)
+
+
+def _extract_apam_candidates(incoming_raw: Any) -> list[Any]:
+    """Validate top-level APAM incoming trips payload and return raw candidate entries."""
+    if isinstance(incoming_raw, list):
+        return incoming_raw
+    if isinstance(incoming_raw, Mapping):
+        extracted = _first_list_field(incoming_raw, *_APAM_TRIPS_LIST_KEYS)
+        if extracted is not None:
+            return list(extracted)
+        has_known_key = False
+        for key in _APAM_TRIPS_LIST_KEYS:
+            if key in incoming_raw:
+                has_known_key = True
+                if incoming_raw[key] is not None:
+                    raise UpstreamError(
+                        source="apam",
+                        message=f"Unexpected non-list '{key}' field in APAM incoming trips response.",
+                    )
+        if has_known_key:
+            return []
+    raise UpstreamError(
+        source="apam",
+        message="Unexpected APAM incoming trips response format.",
+    )
+
+
+def _validate_apam_incoming_trips_payload(payload: Any) -> None:
+    _extract_apam_candidates(payload)
+
+
+def _flatten_apam_buckets(candidates: list[Any]) -> list[Mapping[str, Any]]:
+    """Flatten, deduplicate, and chronologically sort bucketed APAM route-group trip lists."""
     all_bucket = next(
         (
             item
@@ -198,10 +233,12 @@ def _extract_apam_trips(incoming_raw: Any) -> list[Mapping[str, Any]]:
     if all_bucket is not None:
         source_trips: list[Any] = list(all_bucket["trips"])
     else:
-        source_trips = []
-        for bucket in candidates:
-            if isinstance(bucket, Mapping) and isinstance(bucket.get("trips"), list):
-                source_trips.extend(bucket["trips"])
+        source_trips = [
+            trip
+            for bucket in candidates
+            if isinstance(bucket, Mapping) and isinstance(bucket.get("trips"), list)
+            for trip in bucket["trips"]
+        ]
 
     deduped: list[Mapping[str, Any]] = []
     seen_ids: set[str] = set()
@@ -223,6 +260,15 @@ def _extract_apam_trips(incoming_raw: Any) -> list[Mapping[str, Any]]:
             )
         )
     return deduped
+
+
+def _extract_apam_trips(incoming_raw: Any) -> list[Mapping[str, Any]]:
+    """Extract flat trip dicts from APAM responses (both route-group buckets and flat lists)."""
+    candidates = _extract_apam_candidates(incoming_raw)
+    has_buckets = any(isinstance(item, Mapping) and isinstance(item.get("trips"), list) for item in candidates)
+    if not has_buckets:
+        return [item for item in candidates if isinstance(item, Mapping)]
+    return _flatten_apam_buckets(candidates)
 
 
 def _format_apam_arrival(
@@ -265,14 +311,15 @@ def _format_apam_arrival(
     return text, text, None, None
 
 
-def _extract_bikemi_stations(payload: Any, *, feed_name: str) -> list[Any]:
-    if not isinstance(payload, Mapping):
+def _validate_bikemi_payload(payload: Any, *, feed_name: str) -> None:
+    """Validate BikeMi GBFS JSON envelope before caching or parsing."""
+    if not isinstance(payload, dict):
         raise UpstreamError(
             source="bikemi",
             message=f"Unexpected non-object payload from BikeMi {feed_name} feed.",
         )
     data = payload.get("data")
-    if not isinstance(data, Mapping):
+    if not isinstance(data, dict):
         raise UpstreamError(
             source="bikemi",
             message=f"Missing or invalid 'data' object in BikeMi {feed_name} feed.",
@@ -283,6 +330,19 @@ def _extract_bikemi_stations(payload: Any, *, feed_name: str) -> list[Any]:
             source="bikemi",
             message=f"Missing or non-list 'data.stations' in BikeMi {feed_name} feed.",
         )
+
+
+def _validate_bikemi_info(payload: Any) -> None:
+    _validate_bikemi_payload(payload, feed_name="station_information")
+
+
+def _validate_bikemi_status(payload: Any) -> None:
+    _validate_bikemi_payload(payload, feed_name="station_status")
+
+
+def _extract_bikemi_stations(payload: Any, *, feed_name: str) -> list[Any]:
+    _validate_bikemi_payload(payload, feed_name=feed_name)
+    stations: list[Any] = payload["data"]["stations"]
     return stations
 
 
@@ -336,6 +396,79 @@ def _parse_stop_time_updates(
     return projected_stus, omitted_no_data_stops
 
 
+def _extract_trip_delay(tu: Mapping[str, Any], projected_stus: list[dict[str, Any]]) -> int | None:
+    delay = to_int(tu.get("delay"))
+    if delay is not None:
+        return delay
+    for stu_item in projected_stus:
+        if stu_item["arrival_delay"] is not None:
+            return int(stu_item["arrival_delay"])
+        if stu_item["departure_delay"] is not None:
+            return int(stu_item["departure_delay"])
+    return None
+
+
+def _parse_single_trip_update(
+    entity: Mapping[str, Any],
+    *,
+    route_filter: str | None,
+    stop_filter: str | None,
+    trip_filter: str | None,
+    max_stops: int,
+) -> dict[str, Any] | None:
+    tu = _get_field(entity, "trip_update", "tripUpdate")
+    if not isinstance(tu, Mapping):
+        return None
+
+    raw_trip = tu.get("trip")
+    trip: Mapping[str, Any] = raw_trip if isinstance(raw_trip, Mapping) else {}
+    raw_vehicle = tu.get("vehicle")
+    vehicle: Mapping[str, Any] = raw_vehicle if isinstance(raw_vehicle, Mapping) else {}
+
+    trip_id_val = get_str_field(trip, "trip_id", "tripId")
+    route_id_val = get_str_field(trip, "route_id", "routeId")
+
+    if route_filter and route_filter not in (route_id_val or "").casefold():
+        return None
+    if trip_filter and (trip_id_val or "").casefold() != trip_filter:
+        return None
+
+    projected_stus, omitted_no_data_stops = _parse_stop_time_updates(tu, stop_filter=stop_filter)
+    if stop_filter and not projected_stus:
+        return None
+
+    delay = _extract_trip_delay(tu, projected_stus)
+    sched_rel = _get_scalar_enum_field(trip, "schedule_relationship", "scheduleRelationship")
+    has_non_default_sched = _is_non_default_trip_schedule_relationship(sched_rel)
+    if not stop_filter and not trip_filter and not projected_stus and delay is None and not has_non_default_sched:
+        return None
+
+    truncated_stop_updates = max(0, len(projected_stus) - max_stops)
+    if truncated_stop_updates > 0:
+        projected_stus = projected_stus[:max_stops]
+
+    item: dict[str, Any] = {
+        "entity_id": clean_str(entity.get("id")),
+        "trip_id": trip_id_val,
+        "route_id": route_id_val,
+        "direction_id": _get_int_field(trip, "direction_id", "directionId"),
+        "start_time": get_str_field(trip, "start_time", "startTime"),
+        "start_date": get_str_field(trip, "start_date", "startDate"),
+        "vehicle_id": clean_str(vehicle.get("id")),
+        "vehicle_label": clean_str(vehicle.get("label")),
+        "delay": delay,
+        "timestamp": to_int(tu.get("timestamp")),
+        "stop_time_updates": projected_stus,
+    }
+    if omitted_no_data_stops > 0:
+        item["omitted_no_data_stops"] = omitted_no_data_stops
+    if truncated_stop_updates > 0:
+        item["truncated_stop_updates"] = truncated_stop_updates
+    if sched_rel is not None:
+        item["schedule_relationship"] = sched_rel
+    return item
+
+
 def _parse_trip_updates(
     payload: Any,
     *,
@@ -357,69 +490,86 @@ def _parse_trip_updates(
     for entity in entities:
         if not isinstance(entity, Mapping):
             continue
-        tu = _get_field(entity, "trip_update", "tripUpdate")
-        if not isinstance(tu, Mapping):
-            continue
-
-        raw_trip = tu.get("trip")
-        trip: Mapping[str, Any] = raw_trip if isinstance(raw_trip, Mapping) else {}
-        raw_vehicle = tu.get("vehicle")
-        vehicle: Mapping[str, Any] = raw_vehicle if isinstance(raw_vehicle, Mapping) else {}
-
-        trip_id_val = get_str_field(trip, "trip_id", "tripId")
-        route_id_val = get_str_field(trip, "route_id", "routeId")
-
-        if route_filter and route_filter not in (route_id_val or "").casefold():
-            continue
-        if trip_filter and (trip_id_val or "").casefold() != trip_filter:
-            continue
-
-        projected_stus, omitted_no_data_stops = _parse_stop_time_updates(tu, stop_filter=stop_filter)
-        if stop_filter and not projected_stus:
-            continue
-
-        delay = to_int(tu.get("delay"))
-        if delay is None:
-            for stu_item in projected_stus:
-                if stu_item["arrival_delay"] is not None:
-                    delay = stu_item["arrival_delay"]
-                    break
-                if stu_item["departure_delay"] is not None:
-                    delay = stu_item["departure_delay"]
-                    break
-
-        sched_rel = _get_scalar_enum_field(trip, "schedule_relationship", "scheduleRelationship")
-        has_non_default_sched = _is_non_default_trip_schedule_relationship(sched_rel)
-        if not stop_filter and not trip_filter and not projected_stus and delay is None and not has_non_default_sched:
-            continue
-
-        truncated_stop_updates = 0
-        if len(projected_stus) > max_stops:
-            truncated_stop_updates = len(projected_stus) - max_stops
-            projected_stus = projected_stus[:max_stops]
-
-        item: dict[str, Any] = {
-            "entity_id": clean_str(entity.get("id")),
-            "trip_id": trip_id_val,
-            "route_id": route_id_val,
-            "direction_id": _get_int_field(trip, "direction_id", "directionId"),
-            "start_time": get_str_field(trip, "start_time", "startTime"),
-            "start_date": get_str_field(trip, "start_date", "startDate"),
-            "vehicle_id": clean_str(vehicle.get("id")),
-            "vehicle_label": clean_str(vehicle.get("label")),
-            "delay": delay,
-            "timestamp": to_int(tu.get("timestamp")),
-            "stop_time_updates": projected_stus,
-        }
-        if omitted_no_data_stops > 0:
-            item["omitted_no_data_stops"] = omitted_no_data_stops
-        if truncated_stop_updates > 0:
-            item["truncated_stop_updates"] = truncated_stop_updates
-        if sched_rel is not None:
-            item["schedule_relationship"] = sched_rel
-        matched.append(item)
-
+        item = _parse_single_trip_update(
+            entity,
+            route_filter=route_filter,
+            stop_filter=stop_filter,
+            trip_filter=trip_filter,
+            max_stops=max_stops,
+        )
+        if item is not None:
+            matched.append(item)
     return matched, feed_ts
+
+
+def _parse_single_vehicle_position(
+    entity: Mapping[str, Any],
+    *,
+    route_filter: str | None,
+    stop_filter: str | None,
+    trip_filter: str | None,
+    lat: float | None,
+    lon: float | None,
+    radius_km: float | None,
+) -> tuple[float, dict[str, Any]] | None:
+    vp = entity.get("vehicle")
+    if not isinstance(vp, Mapping):
+        return None
+
+    raw_trip = vp.get("trip")
+    trip: Mapping[str, Any] = raw_trip if isinstance(raw_trip, Mapping) else {}
+    raw_vehicle = vp.get("vehicle")
+    vehicle: Mapping[str, Any] = raw_vehicle if isinstance(raw_vehicle, Mapping) else {}
+    raw_position = vp.get("position")
+    position: Mapping[str, Any] = raw_position if isinstance(raw_position, Mapping) else {}
+
+    trip_id_val = get_str_field(trip, "trip_id", "tripId")
+    route_id_val = get_str_field(trip, "route_id", "routeId")
+    stop_id_val = get_str_field(vp, "stop_id", "stopId")
+
+    if route_filter and route_filter not in (route_id_val or "").casefold():
+        return None
+    if trip_filter and (trip_id_val or "").casefold() != trip_filter:
+        return None
+    if stop_filter and (stop_id_val or "").casefold() != stop_filter:
+        return None
+
+    v_lat, v_lon = sanitize_coords(position.get("latitude"), position.get("longitude"))
+
+    raw_dist: float | None = None
+    if lat is not None and lon is not None:
+        if v_lat is None or v_lon is None:
+            return None
+        raw_dist = haversine_km(lat, lon, v_lat, v_lon)
+        if radius_km is not None and raw_dist > radius_km:
+            return None
+
+    raw_bearing = to_float(position.get("bearing"))
+    bearing = raw_bearing if raw_bearing is not None and 0.0 <= raw_bearing <= 360.0 else None
+    raw_speed = to_float(position.get("speed"))
+    speed = raw_speed if raw_speed is not None and raw_speed >= 0.0 else None
+
+    item: dict[str, Any] = {
+        "entity_id": clean_str(entity.get("id")),
+        "trip_id": trip_id_val,
+        "route_id": route_id_val,
+        "direction_id": _get_int_field(trip, "direction_id", "directionId"),
+        "vehicle_id": clean_str(vehicle.get("id")),
+        "vehicle_label": clean_str(vehicle.get("label")),
+        "license_plate": get_str_field(vehicle, "license_plate", "licensePlate"),
+        "lat": v_lat,
+        "lon": v_lon,
+        "bearing": bearing,
+        "speed": speed,
+        "stop_id": stop_id_val,
+        "current_stop_sequence": _get_int_field(vp, "current_stop_sequence", "currentStopSequence"),
+        "current_status": _get_scalar_enum_field(vp, "current_status", "currentStatus"),
+        "occupancy_status": _get_scalar_enum_field(vp, "occupancy_status", "occupancyStatus"),
+        "timestamp": to_int(vp.get("timestamp")),
+    }
+    if raw_dist is not None:
+        item["distance_km"] = round(raw_dist, 3)
+    return (raw_dist if raw_dist is not None else 0.0, item)
 
 
 def _parse_vehicle_positions(
@@ -445,64 +595,17 @@ def _parse_vehicle_positions(
     for entity in entities:
         if not isinstance(entity, Mapping):
             continue
-        vp = entity.get("vehicle")
-        if not isinstance(vp, Mapping):
-            continue
-
-        raw_trip = vp.get("trip")
-        trip: Mapping[str, Any] = raw_trip if isinstance(raw_trip, Mapping) else {}
-        raw_vehicle = vp.get("vehicle")
-        vehicle: Mapping[str, Any] = raw_vehicle if isinstance(raw_vehicle, Mapping) else {}
-        raw_position = vp.get("position")
-        position: Mapping[str, Any] = raw_position if isinstance(raw_position, Mapping) else {}
-
-        trip_id_val = get_str_field(trip, "trip_id", "tripId")
-        route_id_val = get_str_field(trip, "route_id", "routeId")
-        stop_id_val = get_str_field(vp, "stop_id", "stopId")
-
-        if route_filter and route_filter not in (route_id_val or "").casefold():
-            continue
-        if trip_filter and (trip_id_val or "").casefold() != trip_filter:
-            continue
-        if stop_filter and (stop_id_val or "").casefold() != stop_filter:
-            continue
-
-        v_lat, v_lon = sanitize_coords(position.get("latitude"), position.get("longitude"))
-
-        raw_dist: float | None = None
-        if lat is not None and lon is not None:
-            if v_lat is None or v_lon is None:
-                continue
-            raw_dist = haversine_km(lat, lon, v_lat, v_lon)
-            if radius_km is not None and raw_dist > radius_km:
-                continue
-
-        raw_bearing = to_float(position.get("bearing"))
-        bearing = raw_bearing if raw_bearing is not None and 0.0 <= raw_bearing <= 360.0 else None
-        raw_speed = to_float(position.get("speed"))
-        speed = raw_speed if raw_speed is not None and raw_speed >= 0.0 else None
-
-        item: dict[str, Any] = {
-            "entity_id": clean_str(entity.get("id")),
-            "trip_id": trip_id_val,
-            "route_id": route_id_val,
-            "direction_id": _get_int_field(trip, "direction_id", "directionId"),
-            "vehicle_id": clean_str(vehicle.get("id")),
-            "vehicle_label": clean_str(vehicle.get("label")),
-            "license_plate": get_str_field(vehicle, "license_plate", "licensePlate"),
-            "lat": v_lat,
-            "lon": v_lon,
-            "bearing": bearing,
-            "speed": speed,
-            "stop_id": stop_id_val,
-            "current_stop_sequence": _get_int_field(vp, "current_stop_sequence", "currentStopSequence"),
-            "current_status": _get_scalar_enum_field(vp, "current_status", "currentStatus"),
-            "occupancy_status": _get_scalar_enum_field(vp, "occupancy_status", "occupancyStatus"),
-            "timestamp": to_int(vp.get("timestamp")),
-        }
-        if raw_dist is not None:
-            item["distance_km"] = round(raw_dist, 3)
-        matched_with_dist.append((raw_dist if raw_dist is not None else 0.0, item))
+        parsed = _parse_single_vehicle_position(
+            entity,
+            route_filter=route_filter,
+            stop_filter=stop_filter,
+            trip_filter=trip_filter,
+            lat=lat,
+            lon=lon,
+            radius_km=radius_km,
+        )
+        if parsed is not None:
+            matched_with_dist.append(parsed)
 
     if lat is not None and lon is not None:
         matched_with_dist.sort(key=lambda pair: pair[0])
@@ -510,11 +613,105 @@ def _parse_vehicle_positions(
     return [item for _, item in matched_with_dist], feed_ts
 
 
+def _build_bikemi_station_item(
+    info: Mapping[str, Any],
+    *,
+    sid: str,
+    status_by_id: Mapping[str, Mapping[str, Any]],
+    folded_query: str | None,
+    coords: tuple[float, float] | None,
+    radius_km: float,
+) -> tuple[float, dict[str, Any]] | None:
+    name = clean_str(info.get("name")) or sid
+    address = clean_str(info.get("address")) or ""
+    s_lat, s_lon = sanitize_coords(info.get("lat"), info.get("lon"))
+
+    if folded_query:
+        haystack = f"{fold_text(name)} {fold_text(address)}"
+        if folded_query not in haystack and sid.casefold() != folded_query:
+            return None
+
+    raw_dist: float | None = None
+    if coords is not None:
+        if s_lat is None or s_lon is None:
+            return None
+        raw_dist = haversine_km(coords[0], coords[1], s_lat, s_lon)
+        if raw_dist > radius_km:
+            return None
+
+    st = status_by_id.get(sid)
+    status_available = st is not None
+    if st is not None:
+        bikes_available = to_int(st.get("num_bikes_available"))
+        docks_available = to_int(st.get("num_docks_available"))
+        is_renting: bool | None = to_bool(st.get("is_renting"), default=False)
+        is_returning: bool | None = to_bool(st.get("is_returning"), default=False)
+        vehicle_types = _sanitize_bikemi_vehicle_types(st.get("vehicle_types_available"))
+    else:
+        bikes_available = None
+        docks_available = None
+        is_renting = None
+        is_returning = None
+        vehicle_types = []
+
+    item: dict[str, Any] = {
+        "station_id": sid,
+        "name": name,
+        "address": address,
+        "lat": s_lat,
+        "lon": s_lon,
+        "status_available": status_available,
+        "bikes_available": bikes_available,
+        "docks_available": docks_available,
+        "is_renting": is_renting,
+        "is_returning": is_returning,
+    }
+    if raw_dist is not None:
+        item["distance_km"] = round(raw_dist, 3)
+    if vehicle_types:
+        item["vehicle_types_available"] = vehicle_types
+    return (raw_dist if raw_dist is not None else 0.0, item)
+
+
+def _raise_both_busone_failed(spec: BusOneRtFeedSpec, tu_err: Exception, vp_err: Exception) -> None:
+    tu_msg = tu_err.message if isinstance(tu_err, UpstreamError) else str(tu_err)
+    vp_msg = vp_err.message if isinstance(vp_err, UpstreamError) else str(vp_err)
+    status_code = (
+        tu_err.status_code
+        if isinstance(tu_err, UpstreamError) and tu_err.status_code is not None
+        else (vp_err.status_code if isinstance(vp_err, UpstreamError) else None)
+    )
+    hint = (
+        tu_err.hint
+        if isinstance(tu_err, UpstreamError) and tu_err.hint
+        else (vp_err.hint if isinstance(vp_err, UpstreamError) else None)
+    )
+    raise UpstreamError(
+        source=f"busone:{spec.slug}",
+        message=f"Failed fetching both BusOne feeds: trip_updates=({tu_msg}); vehicle_positions=({vp_msg})",
+        status_code=status_code,
+        hint=hint,
+    )
+
+
+def _unwrap_busone_outcome(
+    outcome: Any,
+    *,
+    source: str,
+) -> tuple[Mapping[str, Any] | None, Exception | None]:
+    if isinstance(outcome, Exception):
+        return None, outcome
+    try:
+        return _validate_busone_payload(outcome, source=source), None
+    except UpstreamError as exc:
+        return None, exc
+
+
 class RealtimeBusesClient:
     """Client for Lombardia bus GTFS-RT (BusOne), APAM Mantova real-time, and BikeMi GBFS."""
 
     def __init__(self, http: HttpClient) -> None:
-        self.http = http
+        self._http = http
 
     async def _fetch_busone_feeds(
         self,
@@ -532,77 +729,46 @@ class RealtimeBusesClient:
 
         if want_tu and want_vp:
             tu_res, vp_res = await gather_catching_exceptions(
-                self.http.get_json(
+                self._http.get_json(
                     spec.trip_updates_url,
                     source=tu_source,
                     headers=headers,
                     cache_ttl=20.0,
+                    validator=lambda payload: _check_busone_payload(payload, source=tu_source),
                 ),
-                self.http.get_json(
+                self._http.get_json(
                     spec.vehicle_positions_url,
                     source=vp_source,
                     headers=headers,
                     cache_ttl=20.0,
+                    validator=lambda payload: _check_busone_payload(payload, source=vp_source),
                 ),
             )
-
-            tu_err: Exception | None = None
-            vp_err: Exception | None = None
-            if isinstance(tu_res, Exception):
-                tu_err = tu_res
-            else:
-                try:
-                    tu_payload = _validate_busone_payload(tu_res, source=tu_source)
-                except UpstreamError as exc:
-                    tu_err = exc
-
-            if isinstance(vp_res, Exception):
-                vp_err = vp_res
-            else:
-                try:
-                    vp_payload = _validate_busone_payload(vp_res, source=vp_source)
-                except UpstreamError as exc:
-                    vp_err = exc
+            tu_payload, tu_err = _unwrap_busone_outcome(tu_res, source=tu_source)
+            vp_payload, vp_err = _unwrap_busone_outcome(vp_res, source=vp_source)
 
             if tu_err is not None and vp_err is not None:
-                tu_msg = tu_err.message if isinstance(tu_err, UpstreamError) else str(tu_err)
-                vp_msg = vp_err.message if isinstance(vp_err, UpstreamError) else str(vp_err)
-                status_code = (
-                    tu_err.status_code
-                    if isinstance(tu_err, UpstreamError) and tu_err.status_code is not None
-                    else (vp_err.status_code if isinstance(vp_err, UpstreamError) else None)
-                )
-                hint = (
-                    tu_err.hint
-                    if isinstance(tu_err, UpstreamError) and tu_err.hint
-                    else (vp_err.hint if isinstance(vp_err, UpstreamError) else None)
-                )
-                raise UpstreamError(
-                    source=f"busone:{spec.slug}",
-                    message=(
-                        f"Failed fetching both BusOne feeds: trip_updates=({tu_msg}); vehicle_positions=({vp_msg})"
-                    ),
-                    status_code=status_code,
-                    hint=hint,
-                )
+                _raise_both_busone_failed(spec, tu_err, vp_err)
             if tu_err is not None:
                 errors.append(format_error_dict(tu_err, default_source=tu_source))
             if vp_err is not None:
                 errors.append(format_error_dict(vp_err, default_source=vp_source))
         elif want_tu:
-            raw_tu = await self.http.get_json(
+            raw_tu = await self._http.get_json(
                 spec.trip_updates_url,
                 source=tu_source,
                 headers=headers,
                 cache_ttl=20.0,
+                validator=lambda payload: _check_busone_payload(payload, source=tu_source),
             )
             tu_payload = _validate_busone_payload(raw_tu, source=tu_source)
         else:
-            raw_vp = await self.http.get_json(
+            raw_vp = await self._http.get_json(
                 spec.vehicle_positions_url,
                 source=vp_source,
                 headers=headers,
                 cache_ttl=20.0,
+                validator=lambda payload: _check_busone_payload(payload, source=vp_source),
             )
             vp_payload = _validate_busone_payload(raw_vp, source=vp_source)
 
@@ -613,9 +779,9 @@ class RealtimeBusesClient:
         operator: str,
         *,
         data_type: str = "both",
-        route_id: str | None = None,
-        stop_id: str | None = None,
-        trip_id: str | None = None,
+        route_id: str | int | None = None,
+        stop_id: str | int | None = None,
+        trip_id: str | int | None = None,
         lat: float | None = None,
         lon: float | None = None,
         radius_km: float | None = None,
@@ -632,21 +798,21 @@ class RealtimeBusesClient:
         if dtype not in _VALID_BUSONE_DATA_TYPES:
             raise ValueError(f"Invalid data_type: {data_type!r}. Valid values: {', '.join(_VALID_BUSONE_DATA_TYPES)}.")
 
-        route_filter = _normalize_optional_filter(route_id, "route_id")
-        stop_filter = _normalize_optional_filter(stop_id, "stop_id")
-        trip_filter = _normalize_optional_filter(trip_id, "trip_id")
+        raw_route = normalize_str_or_int(route_id, name="route_id", required=False)
+        raw_stop = normalize_str_or_int(stop_id, name="stop_id", required=False)
+        raw_trip = normalize_str_or_int(trip_id, name="trip_id", required=False)
+        route_filter = raw_route.casefold() if raw_route is not None else None
+        stop_filter = raw_stop.casefold() if raw_stop is not None else None
+        trip_filter = raw_trip.casefold() if raw_trip is not None else None
 
-        coords = validate_coords(lat, lon)
-        valid_radius = validate_radius_km(radius_km)
-        if valid_radius is not None and coords is None:
-            raise ValueError("radius_km requires both lat and lon to be provided.")
+        coords, valid_radius = validate_proximity(lat, lon, radius_km, default_radius_km=None)
         if coords is not None and dtype == "trip_updates":
             raise ValueError(
                 "lat/lon/radius_km proximity filtering applies only when data_type is 'vehicle_positions' or 'both'."
             )
 
         effective_limit = clamp_limit(limit, default=25, max_limit=100)
-        headers = self.http.busone_headers()
+        headers = self._http.busone_headers()
 
         want_tu = dtype in ("both", "trip_updates")
         want_vp = dtype in ("both", "vehicle_positions")
@@ -659,6 +825,7 @@ class RealtimeBusesClient:
         )
 
         result: dict[str, Any] = {
+            "source": "busone",
             "operator": spec.slug,
             "operator_name": spec.name,
             "bacino": spec.bacino,
@@ -670,6 +837,7 @@ class RealtimeBusesClient:
         if coords is not None and dtype == "both":
             result["note"] = "Proximity filter (lat/lon/radius_km) applies to vehicle_positions only."
 
+        count: dict[str, int] = {}
         total_matched: dict[str, int] = {}
         feed_timestamps: dict[str, int] = {}
 
@@ -680,8 +848,10 @@ class RealtimeBusesClient:
                 stop_filter=stop_filter,
                 trip_filter=trip_filter,
             )
+            tu_slice = matched_tu[:effective_limit]
+            count["trip_updates"] = len(tu_slice)
             total_matched["trip_updates"] = len(matched_tu)
-            result["trip_updates"] = matched_tu[:effective_limit]
+            result["trip_updates"] = tu_slice
             if tu_ts is not None:
                 feed_timestamps["trip_updates"] = tu_ts
 
@@ -695,46 +865,30 @@ class RealtimeBusesClient:
                 lon=coords[1] if coords is not None else None,
                 radius_km=valid_radius,
             )
+            vp_slice = matched_vp[:effective_limit]
+            count["vehicle_positions"] = len(vp_slice)
             total_matched["vehicle_positions"] = len(matched_vp)
-            result["vehicle_positions"] = matched_vp[:effective_limit]
+            result["vehicle_positions"] = vp_slice
             if vp_ts is not None:
                 feed_timestamps["vehicle_positions"] = vp_ts
 
+        result["count"] = count
         result["total_matched"] = total_matched
         if feed_timestamps:
             result["feed_timestamps"] = feed_timestamps
-        if errors:
-            result["errors"] = errors
+        result["errors"] = errors
         return result
 
     async def _resolve_apam_stop(self, stop_clean: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        autocomplete_raw = await self.http.get_json(
+        autocomplete_raw = await self._http.get_json(
             APAM_AUTOCOMPLETE_URL,
             source="apam:autocomplete",
             params={"string": stop_clean, "fastSearch": "true"},
             headers=_APAM_HEADERS,
             cache_ttl=300.0,
+            validator=_validate_apam_autocomplete_payload,
         )
-
-        raw_candidates: list[Any]
-        if isinstance(autocomplete_raw, Mapping):
-            results_field = autocomplete_raw.get("results")
-            if results_field is None:
-                raw_candidates = []
-            elif isinstance(results_field, list):
-                raw_candidates = results_field
-            else:
-                raise UpstreamError(
-                    source="apam",
-                    message="Unexpected non-list 'results' field in APAM autocomplete response.",
-                )
-        elif isinstance(autocomplete_raw, list):
-            raw_candidates = autocomplete_raw
-        else:
-            raise UpstreamError(
-                source="apam",
-                message="Unexpected APAM autocomplete response format.",
-            )
+        raw_candidates = _extract_apam_autocomplete_candidates(autocomplete_raw)
 
         candidates: list[dict[str, Any]] = []
         seen_codes: set[str] = set()
@@ -787,38 +941,37 @@ class RealtimeBusesClient:
 
     async def get_apam_realtime(
         self,
-        stop: str,
+        stop: str | int,
         *,
         date: str | None = None,
         time: str | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
         """Resolve an APAM Mantova stop (name or code) and return live incoming bus countdowns."""
-        stop_clean = stop.strip() if isinstance(stop, str) else ""
-        if not stop_clean:
-            raise ValueError("Stop name or code must not be empty.")
-
+        stop_clean = normalize_str_or_int(stop, name="stop", required=True)
         effective_limit = clamp_limit(limit, default=20, max_limit=100)
         base_dt = parse_rome_datetime(
             date,
             time,
             now=rome_now().replace(second=0, microsecond=0),
         ).replace(second=0, microsecond=0)
-        date_str = base_dt.strftime("%d/%m/%Y")
+        apam_date_str = base_dt.strftime("%d/%m/%Y")
+        iso_date_str = base_dt.strftime("%Y-%m-%d")
         time_str = base_dt.strftime("%H:%M")
 
         selected, candidates = await self._resolve_apam_stop(stop_clean)
 
-        incoming_raw = await self.http.get_json(
+        incoming_raw = await self._http.get_json(
             APAM_INCOMING_TRIPS_URL,
             source="apam:incoming_trips",
             params={
                 "stopCode": selected["code"],
-                "date": date_str,
+                "date": apam_date_str,
                 "time": time_str,
             },
             headers=_APAM_HEADERS,
             cache_ttl=15.0,
+            validator=_validate_apam_incoming_trips_payload,
         )
 
         raw_trips = _extract_apam_trips(incoming_raw)
@@ -847,7 +1000,7 @@ class RealtimeBusesClient:
         result: dict[str, Any] = {
             "source": "apam",
             "stop": selected,
-            "date": date_str,
+            "date": iso_date_str,
             "time": time_str,
             "count": len(incoming_trips),
             "total_matched": len(projected_trips),
@@ -860,32 +1013,30 @@ class RealtimeBusesClient:
     async def get_bikemi_stations(
         self,
         *,
-        query: str | None = None,
+        query: str | int | None = None,
         lat: float | None = None,
         lon: float | None = None,
         radius_km: float | None = None,
         limit: int = 15,
     ) -> dict[str, Any]:
         """Join BikeMi Milano GBFS station_information and station_status with query/proximity filters."""
-        if query is not None and not isinstance(query, str):
-            raise ValueError(f"query must be a string or None, got {query!r}.")
-        coords = validate_coords(lat, lon)
-        valid_radius = validate_radius_km(radius_km, allow_zero=False)
-        if valid_radius is not None and coords is None:
-            raise ValueError("radius_km requires both lat and lon to be provided.")
+        query_clean = normalize_str_or_int(query, name="query", required=False)
+        coords, valid_radius = validate_proximity(lat, lon, radius_km, default_radius_km=1.0)
         effective_radius_km = valid_radius if valid_radius is not None else 1.0
-
         effective_limit = clamp_limit(limit, default=15, max_limit=100)
+
         info_payload, status_payload = await asyncio.gather(
-            self.http.get_json(
+            self._http.get_json(
                 BIKEMI_STATION_INFO_URL,
                 source="bikemi:station_information",
                 cache_ttl=3600.0,
+                validator=_validate_bikemi_info,
             ),
-            self.http.get_json(
+            self._http.get_json(
                 BIKEMI_STATION_STATUS_URL,
                 source="bikemi:station_status",
-                cache_ttl=15.0,
+                cache_ttl=30.0,
+                validator=_validate_bikemi_status,
             ),
         )
 
@@ -899,9 +1050,8 @@ class RealtimeBusesClient:
                 if sid is not None:
                     status_by_id[sid] = st
 
-        has_query = bool(query and query.strip())
-        folded_query = fold_text(query) if has_query and query is not None else None
-        if has_query and not folded_query:
+        folded_query = fold_text(query_clean) if query_clean is not None else None
+        if query_clean is not None and not folded_query:
             return {
                 "source": "bikemi",
                 "last_updated": to_int(status_payload.get("last_updated")),
@@ -919,55 +1069,16 @@ class RealtimeBusesClient:
             if sid is None or sid in seen_station_ids:
                 continue
             seen_station_ids.add(sid)
-            name = clean_str(info.get("name")) or sid
-            address = clean_str(info.get("address")) or ""
-            s_lat, s_lon = sanitize_coords(info.get("lat"), info.get("lon"))
-
-            if folded_query:
-                haystack = f"{fold_text(name)} {fold_text(address)}"
-                if folded_query not in haystack and sid.casefold() != folded_query:
-                    continue
-
-            raw_dist: float | None = None
-            if coords is not None:
-                if s_lat is None or s_lon is None:
-                    continue
-                raw_dist = haversine_km(coords[0], coords[1], s_lat, s_lon)
-                if raw_dist > effective_radius_km:
-                    continue
-
-            st = status_by_id.get(sid)
-            status_available = st is not None
-            if st is not None:
-                bikes_available = to_int(st.get("num_bikes_available"))
-                docks_available = to_int(st.get("num_docks_available"))
-                is_renting: bool | None = to_bool(st.get("is_renting"), default=False)
-                is_returning: bool | None = to_bool(st.get("is_returning"), default=False)
-                vehicle_types = _sanitize_bikemi_vehicle_types(st.get("vehicle_types_available"))
-            else:
-                bikes_available = None
-                docks_available = None
-                is_renting = None
-                is_returning = None
-                vehicle_types = []
-
-            item: dict[str, Any] = {
-                "station_id": sid,
-                "name": name,
-                "address": address,
-                "lat": s_lat,
-                "lon": s_lon,
-                "status_available": status_available,
-                "bikes_available": bikes_available,
-                "docks_available": docks_available,
-                "is_renting": is_renting,
-                "is_returning": is_returning,
-            }
-            if raw_dist is not None:
-                item["distance_km"] = round(raw_dist, 3)
-            if vehicle_types:
-                item["vehicle_types_available"] = vehicle_types
-            matched_with_dist.append((raw_dist if raw_dist is not None else 0.0, item))
+            built = _build_bikemi_station_item(
+                info,
+                sid=sid,
+                status_by_id=status_by_id,
+                folded_query=folded_query,
+                coords=coords,
+                radius_km=effective_radius_km,
+            )
+            if built is not None:
+                matched_with_dist.append(built)
 
         if coords is not None:
             matched_with_dist.sort(key=lambda pair: pair[0])

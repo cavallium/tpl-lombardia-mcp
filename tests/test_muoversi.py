@@ -95,6 +95,7 @@ async def test_search_nearby_uses_plural_options_and_from_date(tmp_path: Path) -
                         "x": "9.1885",
                         "y": "45.4605",
                     },
+                    "ignored-non-dict",
                 ],
                 "parking": [],
             },
@@ -122,6 +123,7 @@ async def test_search_nearby_uses_plural_options_and_from_date(tmp_path: Path) -
 
         assert res["kind"] == "nearby"
         assert res["count"] == 1
+        assert res["total_available"] == 2
         assert res["results"][0]["name"] == "Duomo M1 M3"
         assert res["results"][0]["transport"] == "tram"
 
@@ -209,6 +211,7 @@ async def test_get_stop_timetable_uses_singular_option_and_from_date(tmp_path: P
         assert "options" not in seen_tt
         assert "date" not in seen_tt
 
+        assert res["date"] == "2026-12-24"
         assert res["count"] == 3
         assert res["total_available"] == 3
         dep0, dep1, dep2 = res["departures"]
@@ -320,8 +323,10 @@ async def test_plan_trip_uses_date_and_plural_options_with_locality_fallback(tmp
         assert "fromDate" not in seen_solutions
         assert "option" not in seen_solutions
 
+        assert res["date"] == "2026-12-24"
         assert res["mode"] == "arrival"
         assert res["count"] == 1
+        assert res["total_available"] == 1
         it = res["itineraries"][0]
         assert it["duration"] == "01:12"
         assert it["changes"] == 1
@@ -341,7 +346,7 @@ async def test_plan_trip_unresolved_location_raises_upstream_error(tmp_path: Pat
             await client.plan_trip("Nowhere XYZ", "Bergamo")
 
 
-async def test_get_notices_dc_r2_contract(tmp_path: Path) -> None:
+async def test_get_notices_contract_and_caching(tmp_path: Path) -> None:
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -365,6 +370,7 @@ async def test_get_notices_dc_r2_contract(tmp_path: Path) -> None:
         assert res == {
             "source": "muoversi",
             "count": 1,
+            "total_matched": 2,
             "notices": [
                 {"title": "Orari festività", "text": "Orario festivo il 25 dicembre."},
             ],
@@ -372,6 +378,7 @@ async def test_get_notices_dc_r2_contract(tmp_path: Path) -> None:
         # Cached on second call
         res2 = await client.get_notices(limit=5)
         assert res2["count"] == 2
+        assert res2["total_matched"] == 2
         assert calls == 1
 
 
@@ -705,7 +712,7 @@ async def test_get_notices_cap_list_root_and_invalid_root(tmp_path: Path) -> Non
         assert calls == 3
 
 
-async def test_r3_blank_location_with_valid_coords_uses_coordinate_label(tmp_path: Path) -> None:
+async def test_blank_location_with_valid_coords_uses_coordinate_label(tmp_path: Path) -> None:
     captured_tt: dict[str, Any] = {}
     captured_sol: dict[str, Any] = {}
 
@@ -751,7 +758,7 @@ async def test_r3_blank_location_with_valid_coords_uses_coordinate_label(tmp_pat
             await client.plan_trip("   ", "Bergamo")
 
 
-async def test_r3_leading_non_dicts_trailing_none_stops_and_line_filtering(tmp_path: Path) -> None:
+async def test_leading_non_dicts_skipped_and_valid_totals_counted(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path.rsplit("/", 1)[-1]
         if path == "searchNearby":
@@ -879,10 +886,12 @@ async def test_r3_leading_non_dicts_trailing_none_stops_and_line_filtering(tmp_p
 
         tt1 = await client.get_stop_timetable("Duomo", lat=45.46, lon=9.19, limit=1)
         assert tt1["count"] == 1
+        assert tt1["total_available"] == 2
         assert tt1["departures"][0]["destination"] == "Piazza Castelli"
 
         tt2 = await client.get_stop_timetable("Duomo", lat=45.46, lon=9.19, limit=2)
         assert tt2["count"] == 2
+        assert tt2["total_available"] == 2
         assert tt2["departures"][1]["destination"] == "Cimitero Maggiore"
 
         trip = await client.plan_trip(
@@ -895,14 +904,16 @@ async def test_r3_leading_non_dicts_trailing_none_stops_and_line_filtering(tmp_p
             limit=1,
         )
         assert trip["count"] == 1
+        assert trip["total_available"] == 2
         assert trip["itineraries"][0]["legs"][0]["stops_count"] == 2
 
         notices = await client.get_notices(limit=1)
         assert notices["count"] == 1
+        assert notices["total_matched"] == 2
         assert notices["notices"][0]["title"] == "Notice A"
 
 
-async def test_r3_validate_max_distance_and_bare_string_modes(tmp_path: Path) -> None:
+async def test_validate_max_distance_and_bare_string_modes(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"Should not have called {request.url}")
 
@@ -917,7 +928,7 @@ async def test_r3_validate_max_distance_and_bare_string_modes(tmp_path: Path) ->
                 normalize_modes(bad_modes)  # type: ignore[arg-type]
 
 
-async def test_r4_search_rejects_nearby_only_params_for_text_kinds(tmp_path: Path) -> None:
+async def test_search_rejects_nearby_only_params_for_text_kinds(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"Should not have called {request.url}")
 
@@ -933,7 +944,7 @@ async def test_r4_search_rejects_nearby_only_params_for_text_kinds(tmp_path: Pat
             await client.search(kind="localities", query="Bergamo", lon=9.6)
 
 
-def test_r4_normalize_modes_integers_and_bool_rejection() -> None:
+def test_normalize_modes_integers_and_bool_rejection() -> None:
     assert normalize_modes([1, 2]) == ["1", "2"]
     assert normalize_modes((1, "bus", 6, 1)) == ["1", "3", "6"]
     for bad_seq in ([True], [False], [1.5], [None]):
@@ -943,7 +954,7 @@ def test_r4_normalize_modes_integers_and_bool_rejection() -> None:
         normalize_modes([7])
 
 
-async def test_r4_non_str_inputs_raise_value_error(tmp_path: Path) -> None:
+async def test_non_str_inputs_raise_value_error(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"Should not have called {request.url}")
 
@@ -963,3 +974,181 @@ async def test_r4_non_str_inputs_raise_value_error(tmp_path: Path) -> None:
             await client.plan_trip(123, "Bergamo")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="destination"):
             await client.plan_trip("Milano", 123, destination_lat=45.69, destination_lon=9.67)  # type: ignore[arg-type]
+
+
+async def test_get_notices_cache_immutability(tmp_path: Path) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        assert str(request.url) == f"{BASE_URL}/info"
+        calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "notices": [
+                    {"title": "Original Notice", "description": "Original Body"},
+                ]
+            },
+        )
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        first = await client.get_notices()
+        first["notices"][0]["title"] = "MUTATED"
+        first["notices"].clear()
+
+        second = await client.get_notices()
+        assert calls == 1
+        assert second["count"] == 1
+        assert second["total_matched"] == 1
+        assert second["notices"] == [{"title": "Original Notice", "text": "Original Body"}]
+
+
+async def test_resolve_location_bounds_localities_fallback_to_five_stops_area_posts(
+    tmp_path: Path,
+) -> None:
+    stops_area_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode())
+        if url == f"{BASE_URL}/stopsArea":
+            stops_area_queries.append(body["text"])
+            return httpx.Response(200, json=[])
+        if url == f"{BASE_URL}/localities":
+            return httpx.Response(
+                200,
+                json=[{"locality": f"Locality {i}"} for i in range(20)],
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        with pytest.raises(UpstreamError, match="Could not resolve coordinates"):
+            await client.plan_trip(
+                "Milano",
+                "Unknown Place",
+                origin_lat=45.4642,
+                origin_lon=9.1900,
+            )
+        # 1 initial /stopsArea lookup + at most 5 /stopsArea lookups from localities[:5]
+        assert stops_area_queries == [
+            "Unknown Place",
+            "Locality 0",
+            "Locality 1",
+            "Locality 2",
+            "Locality 3",
+            "Locality 4",
+        ]
+
+
+async def test_search_and_nearby_sanitize_zero_and_out_of_range_coords(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        if path == "stopsArea":
+            return httpx.Response(
+                200,
+                json=[
+                    {"code": "1", "stopArea": "Sentinel Zero", "x": "0.0", "y": "0.0"},
+                    {"code": "2", "stopArea": "Out Of Range", "x": "250.0", "y": "45.5"},
+                    {"code": "3", "stopArea": "Valid Stop", "x": "9.19", "y": "45.46"},
+                ],
+            )
+        if path == "localities":
+            return httpx.Response(
+                200,
+                json=[
+                    {"locality": "Zero Locality", "x": "0", "y": "0"},
+                    {"locality": "Bad Lat Locality", "x": "9.2", "y": "95.0"},
+                    {"locality": "Valid Locality", "x": "9.67", "y": "45.69"},
+                ],
+            )
+        if path == "searchNearby":
+            return httpx.Response(
+                200,
+                json={
+                    "stops": [
+                        {"id": "10", "name": "Zero Stop", "line": ["1"], "transportClass": "3", "x": "0", "y": "0"},
+                        {"id": "11", "name": "Bad Lon", "line": ["2"], "transportClass": "3", "x": "-200", "y": "45.5"},
+                        {
+                            "id": "12",
+                            "name": "Valid Nearby",
+                            "line": ["3"],
+                            "transportClass": "3",
+                            "x": "9.19",
+                            "y": "45.46",
+                        },
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected path: {path}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        stops = await client.search(query="Test", kind="stops")
+        assert stops["results"][0]["lat"] is None and stops["results"][0]["lon"] is None
+        assert stops["results"][1]["lat"] is None and stops["results"][1]["lon"] is None
+        assert stops["results"][2]["lat"] == pytest.approx(45.46)
+        assert stops["results"][2]["lon"] == pytest.approx(9.19)
+
+        locs = await client.search(query="Test", kind="localities")
+        assert "lat" not in locs["results"][0] and "lon" not in locs["results"][0]
+        assert "lat" not in locs["results"][1] and "lon" not in locs["results"][1]
+        assert locs["results"][2]["lat"] == pytest.approx(45.69)
+        assert locs["results"][2]["lon"] == pytest.approx(9.67)
+
+        nearby = await client.search(kind="nearby", lat=45.46, lon=9.19)
+        assert nearby["results"][0]["lat"] is None and nearby["results"][0]["lon"] is None
+        assert nearby["results"][1]["lat"] is None and nearby["results"][1]["lon"] is None
+        assert nearby["results"][2]["lat"] == pytest.approx(45.46)
+        assert nearby["results"][2]["lon"] == pytest.approx(9.19)
+
+
+async def test_get_stop_timetable_candidate_stops_iso_date_and_valid_total_available(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        if path == "stopsArea":
+            return httpx.Response(
+                200,
+                json=[
+                    {"code": "000", "stopArea": "Invalid Zero", "x": "0", "y": "0"},
+                    {"code": "101", "stopArea": "Milano, Duomo M1 M3", "x": "9.1903", "y": "45.4646"},
+                    {"code": "102", "stopArea": "Monza, Duomo", "x": "9.2755", "y": "45.5845"},
+                    {"code": "103", "stopArea": "Como, Duomo", "x": "9.0836", "y": "45.8117"},
+                    {"code": "104", "stopArea": "Brescia, Duomo", "x": "10.2215", "y": "45.5387"},
+                    {"code": "105", "stopArea": "Cremona, Duomo", "x": "10.0256", "y": "45.1335"},
+                    {"code": "106", "stopArea": "Pavia, Duomo", "x": "9.1536", "y": "45.1846"},
+                ],
+            )
+        if path == "stopsTimeTables":
+            body = json.loads(request.content.decode())
+            assert body["fromDate"] == "24/12/2026"
+            return httpx.Response(
+                200,
+                json=[
+                    None,
+                    "malformed",
+                    {"time": "14:00", "line": "M1", "start": "SESTO FS", "transport": "2"},
+                    {"time": "14:05", "line": "M3", "start": "COMASINA", "transport": "2"},
+                ],
+            )
+        raise AssertionError(f"Unexpected path: {path}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        res = await client.get_stop_timetable("Duomo", date="24/12/2026", time="14:00", limit=1)
+        assert res["date"] == "2026-12-24"
+        assert res["count"] == 1
+        assert res["total_available"] == 2
+        assert "candidate_stops" in res
+        assert len(res["candidate_stops"]) == 5
+        assert res["candidate_stops"][0] == {
+            "code": "101",
+            "name": "Milano, Duomo M1 M3",
+            "lat": 45.4646,
+            "lon": 9.1903,
+        }
+        assert [c["code"] for c in res["candidate_stops"]] == ["101", "102", "103", "104", "105"]

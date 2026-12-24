@@ -7,16 +7,19 @@ from collections.abc import Sequence
 from typing import Any
 
 from ._utils import (
+    UpstreamError,
     clamp_int,
     clamp_limit,
     clean_str,
+    fold_text,
+    normalize_optional_str,
     parse_rome_datetime,
     sanitize_coords,
     to_float,
     to_int,
     validate_coords,
 )
-from .http_client import HttpClient, UpstreamError, fold_text
+from .http_client import HttpClient
 
 BASE_URL = "https://www.muoversi.regione.lombardia.it/planner/api"
 
@@ -51,7 +54,6 @@ _TEXT_SEARCH_ENDPOINTS: dict[str, str] = {
     "lines": "lines",
     "localities": "localities",
 }
-_INFO_CACHE_KEY = "muoversi:info"
 _MAX_DISTANCE_M = 50_000
 
 
@@ -86,31 +88,48 @@ def normalize_modes(modes: Sequence[str | int] | None) -> list[str]:
     return normalized or list(DEFAULT_MODE_CODES)
 
 
-def _format_muoversi_date_time(date_str: str | None, time_str: str | None) -> tuple[str, str]:
+def _format_muoversi_date_time(date_str: str | None, time_str: str | None) -> tuple[str, str, str]:
+    """Parse date/time in Europe/Rome and return ``(dd/mm/yyyy, yyyy-mm-dd, HH:MM)``."""
     dt = parse_rome_datetime(date_str, time_str)
-    return dt.strftime("%d/%m/%Y"), dt.strftime("%H:%M")
+    return dt.strftime("%d/%m/%Y"), dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
 
 
 def _clamp_max_distance_m(max_distance_m: int, *, default: int = 500) -> int:
-    if max_distance_m is None:
-        raise ValueError("max_distance_m must be an integer, got None.")
     return clamp_int(
         max_distance_m,
         default=default,
         min_value=1,
         max_value=_MAX_DISTANCE_M,
         param_name="max_distance_m",
+        allow_none=False,
     )
 
 
-def _extract_valid_xy(item: dict[str, Any]) -> tuple[str, str] | None:
+def _extract_valid_xy(item: dict[str, Any]) -> tuple[str, str, float, float] | None:
     """Validate candidate Muoversi x (lon) and y (lat), rejecting non-finite, out-of-bounds, and (0, 0)."""
     lat, lon = sanitize_coords(item.get("y"), item.get("x"))
     if lat is None or lon is None:
         return None
     x_str = clean_str(item.get("x")) or str(lon)
     y_str = clean_str(item.get("y")) or str(lat)
-    return x_str, y_str
+    return x_str, y_str, lat, lon
+
+
+def _prepare_location_input(
+    query: str,
+    lat: float | None,
+    lon: float | None,
+    *,
+    name: str,
+) -> tuple[str, tuple[float, float] | None]:
+    """Validate location name and optional WGS84 coordinates before issuing HTTP requests."""
+    if not isinstance(query, str):
+        raise ValueError(f"{name} must be a string, got {query!r}.")
+    coords = validate_coords(lat, lon, required=False)
+    cleaned = query.strip()
+    if not cleaned and coords is None:
+        raise ValueError("Location query must not be empty.")
+    return cleaned, coords
 
 
 def _normalize_leg_mode(tcode: str, tdesc: str) -> str:
@@ -123,6 +142,125 @@ def _normalize_leg_mode(tcode: str, tdesc: str) -> str:
     if "piedi" in folded or folded in ("walk", "walking", "foot", "on foot"):
         return "walk"
     return tdesc.lower()
+
+
+def _project_text_search_item(normalized_kind: str, item: dict[str, Any]) -> dict[str, Any]:
+    if normalized_kind == "stops":
+        stop_lat, stop_lon = sanitize_coords(item.get("y"), item.get("x"))
+        return {
+            "code": clean_str(item.get("code")),
+            "name": clean_str(item.get("stopArea")) or clean_str(item.get("name")) or "",
+            "lat": stop_lat,
+            "lon": stop_lon,
+        }
+    if normalized_kind == "lines":
+        return {
+            "code": clean_str(item.get("code")),
+            "label": clean_str(item.get("label")) or "",
+            "line": clean_str(item.get("line")),
+        }
+    entry: dict[str, Any] = {
+        "name": clean_str(item.get("locality")) or clean_str(item.get("name")) or "",
+    }
+    lat_val, lon_val = sanitize_coords(item.get("y"), item.get("x"))
+    if lat_val is not None and lon_val is not None:
+        entry["lat"] = lat_val
+        entry["lon"] = lon_val
+    return entry
+
+
+def _extract_last_stop_name(stops: list[Any]) -> str | None:
+    for entry in reversed(stops):
+        if isinstance(entry, dict) and (stop_name := clean_str(entry.get("stop"))):
+            return stop_name
+    return None
+
+
+def _parse_stop_departure(item: dict[str, Any]) -> dict[str, Any]:
+    tcode = clean_str(item.get("transport")) or ""
+    principal_val = item.get("principalStops")
+    principal_raw: list[Any] = principal_val if isinstance(principal_val, list) else []
+    stops_val = item.get("stops")
+    stops_raw: list[Any] = stops_val if isinstance(stops_val, list) else []
+
+    principal_stops = [
+        {
+            "time": clean_str(s.get("time")) or "",
+            "stop": clean_str(s.get("stop")) or "",
+        }
+        for s in principal_raw
+        if isinstance(s, dict)
+    ][:5]
+
+    # Live Muoversi /stopsTimeTables uses "start" for the terminus/destination name.
+    destination = (
+        clean_str(item.get("start")) or _extract_last_stop_name(principal_raw) or _extract_last_stop_name(stops_raw)
+    )
+    return {
+        "time": clean_str(item.get("time")) or "",
+        "line": clean_str(item.get("line")) or "",
+        "transport": TRANSPORT_CODE_TO_NAME.get(tcode, tcode or None),
+        "destination": destination,
+        "note": clean_str(item.get("note")),
+        "principal_stops": principal_stops,
+    }
+
+
+def _parse_itinerary_leg(sec: dict[str, Any]) -> dict[str, Any]:
+    tcode = clean_str(sec.get("transport")) or ""
+    tdesc = clean_str(sec.get("transportDescription")) or ""
+    raw_stops_val = sec.get("stops")
+    raw_stops: list[Any] = raw_stops_val if isinstance(raw_stops_val, list) else []
+    return {
+        "mode": _normalize_leg_mode(tcode, tdesc),
+        "transport_description": tdesc or None,
+        "line": clean_str(sec.get("line")),
+        "manager": clean_str(sec.get("manager")),
+        "departure": clean_str(sec.get("departure")) or "",
+        "departure_time": clean_str(sec.get("departureTime")) or "",
+        "arrival": clean_str(sec.get("arrival")) or "",
+        "arrival_time": clean_str(sec.get("arrivalTime")) or "",
+        "duration": clean_str(sec.get("duration")),
+        "stops_count": sum(1 for s in raw_stops if isinstance(s, dict)),
+        "note": clean_str(sec.get("note")),
+    }
+
+
+def _parse_itinerary(sol: dict[str, Any]) -> dict[str, Any]:
+    sections_val = sol.get("sections")
+    sections: list[Any] = sections_val if isinstance(sections_val, list) else []
+    legs = [_parse_itinerary_leg(sec) for sec in sections if isinstance(sec, dict)]
+    return {
+        "departure": clean_str(sol.get("departure")) or "",
+        "departure_time": clean_str(sol.get("departureTime")) or "",
+        "arrival": clean_str(sol.get("arrival")) or "",
+        "arrival_time": clean_str(sol.get("arrivalTime")) or "",
+        "duration": clean_str(sol.get("duration")),
+        "changes": to_int(sol.get("exchangesNumber")),
+        "transports": clean_str(sol.get("transports")),
+        "legs": legs,
+    }
+
+
+def _extract_raw_notices(raw: Any) -> list[Any]:
+    if isinstance(raw, dict):
+        if "notices" in raw and raw["notices"] is not None and not isinstance(raw["notices"], list):
+            raise UpstreamError(
+                source="muoversi",
+                message="Unexpected 'notices' format in Muoversi /info payload; expected a list.",
+            )
+        notices = raw.get("notices")
+        return notices if isinstance(notices, list) else []
+    if isinstance(raw, list):
+        return raw
+    raise UpstreamError(
+        source="muoversi",
+        message="Unexpected payload format from Muoversi /info; expected object or list.",
+    )
+
+
+def _validate_notices_payload(raw: Any) -> None:
+    _extract_raw_notices(raw)
 
 
 class MuoversiClient:
@@ -150,72 +288,80 @@ class MuoversiClient:
     def _pick_best_stop_with_coords(
         query: str,
         candidates: list[dict[str, Any]],
-    ) -> dict[str, str] | None:
+    ) -> tuple[dict[str, str] | None, list[dict[str, Any]]]:
         q_fold = fold_text(query)
-        with_coords: list[tuple[dict[str, Any], str, str]] = []
+        with_coords: list[tuple[dict[str, Any], str, str, float, float]] = []
         for cand in candidates:
             xy = _extract_valid_xy(cand)
             if xy is not None:
-                with_coords.append((cand, xy[0], xy[1]))
+                with_coords.append((cand, xy[0], xy[1], xy[2], xy[3]))
         if not with_coords:
-            return None
+            return None, []
 
-        best_entry: tuple[dict[str, Any], str, str] | None = None
+        best_entry = with_coords[0]
         for entry in with_coords:
-            cand = entry[0]
-            name = clean_str(cand.get("stopArea")) or clean_str(cand.get("name")) or ""
+            name = clean_str(entry[0].get("stopArea")) or clean_str(entry[0].get("name")) or ""
             if fold_text(name) == q_fold:
                 best_entry = entry
                 break
-        if best_entry is None:
-            best_entry = with_coords[0]
 
-        best_cand, x_str, y_str = best_entry
-        return {
+        best_cand, x_str, y_str, _, _ = best_entry
+        picked = {
             "name": clean_str(best_cand.get("stopArea")) or clean_str(best_cand.get("name")) or query,
             "x": x_str,
             "y": y_str,
         }
+        normalized_candidates = [
+            {
+                "code": clean_str(cand.get("code")),
+                "name": clean_str(cand.get("stopArea")) or clean_str(cand.get("name")) or "",
+                "lat": lat_f,
+                "lon": lon_f,
+            }
+            for cand, _, _, lat_f, lon_f in with_coords[:5]
+        ]
+        return picked, normalized_candidates
+
+    async def _resolve_via_localities(self, cleaned: str) -> dict[str, str] | None:
+        localities = await self._post_text_search("localities", cleaned, max_result=5)
+        tried_folded: set[str] = {fold_text(cleaned)}
+        for loc in localities[:5]:
+            loc_name = clean_str(loc.get("locality")) or clean_str(loc.get("name"))
+            xy = _extract_valid_xy(loc)
+            if xy is not None:
+                return {"name": loc_name or cleaned, "x": xy[0], "y": xy[1]}
+            if not loc_name:
+                continue
+            loc_fold = fold_text(loc_name)
+            if not loc_fold or loc_fold in tried_folded:
+                continue
+            tried_folded.add(loc_fold)
+            retry_candidates = await self._post_text_search("stopsArea", loc_name, max_result=5)
+            picked, _ = self._pick_best_stop_with_coords(loc_name, retry_candidates)
+            if picked is not None:
+                return picked
+        return None
 
     async def _resolve_location(
         self,
-        query: str,
-        lat: float | None,
-        lon: float | None,
+        cleaned: str,
+        coords: tuple[float, float] | None,
         *,
         fallback_localities: bool = True,
-    ) -> dict[str, str]:
-        if not isinstance(query, str):
-            raise ValueError(f"Location query must be a string, got {query!r}.")
-        coords = validate_coords(lat, lon, required=False)
-        cleaned = query.strip()
+    ) -> tuple[dict[str, str], list[dict[str, Any]]]:
         if coords is not None:
             lat_f, lon_f = coords
-            return {"name": cleaned or "Coordinate", "x": str(lon_f), "y": str(lat_f)}
-        if not cleaned:
-            raise ValueError("Location query must not be empty.")
+            return {"name": cleaned or "Coordinate", "x": str(lon_f), "y": str(lat_f)}, []
 
         stop_candidates = await self._post_text_search("stopsArea", cleaned, max_result=5)
-        picked = self._pick_best_stop_with_coords(cleaned, stop_candidates)
+        picked, valid_candidates = self._pick_best_stop_with_coords(cleaned, stop_candidates)
         if picked is not None:
-            return picked
+            return picked, valid_candidates
 
         if fallback_localities:
-            localities = await self._post_text_search("localities", cleaned, max_result=5)
-            tried_folded: set[str] = {fold_text(cleaned)}
-            for loc in localities:
-                loc_name = clean_str(loc.get("locality")) or clean_str(loc.get("name"))
-                xy = _extract_valid_xy(loc)
-                if xy is not None:
-                    return {"name": loc_name or cleaned, "x": xy[0], "y": xy[1]}
-                if loc_name:
-                    loc_fold = fold_text(loc_name)
-                    if loc_fold and loc_fold not in tried_folded:
-                        tried_folded.add(loc_fold)
-                        retry_candidates = await self._post_text_search("stopsArea", loc_name, max_result=5)
-                        picked = self._pick_best_stop_with_coords(loc_name, retry_candidates)
-                        if picked is not None:
-                            return picked
+            via_locality = await self._resolve_via_localities(cleaned)
+            if via_locality is not None:
+                return via_locality, []
 
         raise UpstreamError(
             source="muoversi",
@@ -236,13 +382,13 @@ class MuoversiClient:
         lat_f, lon_f = validate_coords(lat, lon, required=True)
         clamped_distance_m = _clamp_max_distance_m(max_distance_m, default=500)
         normalized_modes = normalize_modes(modes)
-        date_str, time_str = _format_muoversi_date_time(None, None)
+        api_date, _, time_str = _format_muoversi_date_time(None, None)
         payload = {
-            "stop": clean_str(query) or "Coordinate",
+            "stop": query or "Coordinate",
             "x": str(lon_f),
             "y": str(lat_f),
             "rifDate": "0",
-            "fromDate": date_str,
+            "fromDate": api_date,
             "when": time_str,
             "options": normalized_modes,
             "maxDistance": str(clamped_distance_m),
@@ -258,12 +404,9 @@ class MuoversiClient:
                 message="Unexpected payload format from Muoversi /searchNearby; expected object with 'stops' list.",
             )
 
+        valid_stops = [item for item in data["stops"] if isinstance(item, dict)]
         results: list[dict[str, Any]] = []
-        for item in data["stops"]:
-            if len(results) >= limit:
-                break
-            if not isinstance(item, dict):
-                continue
+        for item in valid_stops[:limit]:
             tcode = clean_str(item.get("transportClass")) or ""
             raw_lines = item.get("line")
             lines = (
@@ -271,6 +414,7 @@ class MuoversiClient:
                 if isinstance(raw_lines, list)
                 else []
             )
+            stop_lat, stop_lon = sanitize_coords(item.get("y"), item.get("x"))
             results.append(
                 {
                     "id": clean_str(item.get("id")),
@@ -278,8 +422,8 @@ class MuoversiClient:
                     "lines": lines,
                     "transport": TRANSPORT_CODE_TO_NAME.get(tcode, tcode or None),
                     "transport_code": tcode or None,
-                    "lat": to_float(item.get("y")),
-                    "lon": to_float(item.get("x")),
+                    "lat": stop_lat,
+                    "lon": stop_lon,
                 }
             )
         return {
@@ -289,6 +433,7 @@ class MuoversiClient:
             "lon": lon_f,
             "max_distance_m": clamped_distance_m,
             "count": len(results),
+            "total_available": len(valid_stops),
             "results": results,
         }
 
@@ -311,14 +456,12 @@ class MuoversiClient:
             valid = ", ".join(sorted(_VALID_SEARCH_KINDS))
             raise ValueError(f"Invalid kind {kind!r}; expected one of: {valid}.")
 
-        if query is not None and not isinstance(query, str):
-            raise ValueError(f"query must be a string or None, got {query!r}.")
-
+        cleaned_query = normalize_optional_str(query, name="query")
         capped_limit = clamp_limit(limit, default=15, max_limit=100)
 
         if normalized_kind == "nearby":
             return await self._search_nearby(
-                query=query,
+                query=cleaned_query,
                 lat=lat,
                 lon=lon,
                 max_distance_m=max_distance_m,
@@ -328,43 +471,12 @@ class MuoversiClient:
 
         if lat is not None or lon is not None or modes is not None:
             raise ValueError("lat, lon, and modes apply only when kind='nearby'.")
-
-        cleaned_query = clean_str(query)
         if not cleaned_query:
             raise ValueError(f"query is required when kind={normalized_kind!r}.")
 
         endpoint = _TEXT_SEARCH_ENDPOINTS[normalized_kind]
         items = await self._post_text_search(endpoint, cleaned_query, max_result=capped_limit)
-
-        results: list[dict[str, Any]] = []
-        for item in items[:capped_limit]:
-            if normalized_kind == "stops":
-                results.append(
-                    {
-                        "code": clean_str(item.get("code")),
-                        "name": clean_str(item.get("stopArea")) or clean_str(item.get("name")) or "",
-                        "lat": to_float(item.get("y")),
-                        "lon": to_float(item.get("x")),
-                    }
-                )
-            elif normalized_kind == "lines":
-                results.append(
-                    {
-                        "code": clean_str(item.get("code")),
-                        "label": clean_str(item.get("label")) or "",
-                        "line": clean_str(item.get("line")),
-                    }
-                )
-            else:
-                entry: dict[str, Any] = {
-                    "name": clean_str(item.get("locality")) or clean_str(item.get("name")) or "",
-                }
-                lat_val = to_float(item.get("y"))
-                lon_val = to_float(item.get("x"))
-                if lat_val is not None and lon_val is not None:
-                    entry["lat"] = lat_val
-                    entry["lon"] = lon_val
-                results.append(entry)
+        results = [_project_text_search_item(normalized_kind, item) for item in items[:capped_limit]]
 
         return {
             "source": "muoversi",
@@ -387,20 +499,23 @@ class MuoversiClient:
         limit: int = 25,
     ) -> dict[str, Any]:
         """Get upcoming departures at any Lombardia stop (uses singular 'option' & 'fromDate')."""
-        if not isinstance(stop, str):
-            raise ValueError(f"stop must be a string, got {stop!r}.")
+        cleaned_stop, stop_coords = _prepare_location_input(stop, lat, lon, name="stop")
         capped_limit = clamp_limit(limit, default=25, max_limit=100)
         clamped_distance_m = _clamp_max_distance_m(max_distance_m, default=500)
         normalized_modes = normalize_modes(modes)
-        date_str, time_str = _format_muoversi_date_time(date, time)
-        resolved = await self._resolve_location(stop, lat, lon, fallback_localities=False)
+        api_date, iso_date, time_str = _format_muoversi_date_time(date, time)
+        resolved, candidate_stops = await self._resolve_location(
+            cleaned_stop,
+            stop_coords,
+            fallback_localities=False,
+        )
 
         payload = {
             "stop": resolved["name"],
             "x": resolved["x"],
             "y": resolved["y"],
             "rifDate": "0",
-            "fromDate": date_str,
+            "fromDate": api_date,
             "when": time_str,
             "option": normalized_modes,
             "maxDistance": str(clamped_distance_m),
@@ -416,64 +531,23 @@ class MuoversiClient:
                 message="Unexpected non-list payload from Muoversi /stopsTimeTables.",
             )
 
-        departures: list[dict[str, Any]] = []
-        for item in raw:
-            if len(departures) >= capped_limit:
-                break
-            if not isinstance(item, dict):
-                continue
-            tcode = clean_str(item.get("transport")) or ""
-            principal_val = item.get("principalStops")
-            principal_raw: list[Any] = principal_val if isinstance(principal_val, list) else []
-            stops_val = item.get("stops")
-            stops_raw: list[Any] = stops_val if isinstance(stops_val, list) else []
-            principal_stops: list[dict[str, str]] = []
-            for s in principal_raw:
-                if len(principal_stops) >= 5:
-                    break
-                if not isinstance(s, dict):
-                    continue
-                principal_stops.append(
-                    {
-                        "time": clean_str(s.get("time")) or "",
-                        "stop": clean_str(s.get("stop")) or "",
-                    }
-                )
-            # Live Muoversi /stopsTimeTables uses "start" for the terminus/destination name.
-            destination: str | None = clean_str(item.get("start"))
-            if destination is None:
-                for s in reversed(principal_raw):
-                    if isinstance(s, dict) and (stop_name := clean_str(s.get("stop"))):
-                        destination = stop_name
-                        break
-            if destination is None:
-                for s in reversed(stops_raw):
-                    if isinstance(s, dict) and (stop_name := clean_str(s.get("stop"))):
-                        destination = stop_name
-                        break
+        valid_rows = [item for item in raw if isinstance(item, dict)]
+        departures = [_parse_stop_departure(item) for item in valid_rows[:capped_limit]]
 
-            departures.append(
-                {
-                    "time": clean_str(item.get("time")) or "",
-                    "line": clean_str(item.get("line")) or "",
-                    "transport": TRANSPORT_CODE_TO_NAME.get(tcode, tcode or None),
-                    "destination": destination,
-                    "note": clean_str(item.get("note")),
-                    "principal_stops": principal_stops,
-                }
-            )
-
-        return {
+        result: dict[str, Any] = {
             "source": "muoversi",
             "stop": resolved["name"],
             "lat": to_float(resolved["y"]),
             "lon": to_float(resolved["x"]),
-            "date": date_str,
+            "date": iso_date,
             "time": time_str,
             "count": len(departures),
-            "total_available": len(raw),
+            "total_available": len(valid_rows),
             "departures": departures,
         }
+        if len(candidate_stops) > 1:
+            result["candidate_stops"] = candidate_stops
+        return result
 
     async def plan_trip(
         self,
@@ -492,26 +566,21 @@ class MuoversiClient:
         limit: int = 5,
     ) -> dict[str, Any]:
         """Plan intermodal trips across all Lombardia TPL agencies (uses 'date' & plural 'options')."""
-        if not isinstance(origin, str):
-            raise ValueError(f"origin must be a string, got {origin!r}.")
-        if not isinstance(destination, str):
-            raise ValueError(f"destination must be a string, got {destination!r}.")
+        origin_cleaned, origin_coords = _prepare_location_input(origin, origin_lat, origin_lon, name="origin")
+        dest_cleaned, dest_coords = _prepare_location_input(
+            destination,
+            destination_lat,
+            destination_lon,
+            name="destination",
+        )
         capped_limit = clamp_limit(limit, default=5, max_limit=20)
         clamped_distance_m = _clamp_max_distance_m(max_distance_m, default=1000)
         normalized_modes = normalize_modes(modes)
-        date_str, time_str = _format_muoversi_date_time(date, time)
+        api_date, iso_date, time_str = _format_muoversi_date_time(date, time)
 
-        # Validate both endpoints synchronously before launching concurrent HTTP lookups.
-        origin_coords = validate_coords(origin_lat, origin_lon, required=False)
-        dest_coords = validate_coords(destination_lat, destination_lon, required=False)
-        origin_cleaned = origin.strip()
-        dest_cleaned = destination.strip()
-        if (not origin_cleaned and origin_coords is None) or (not dest_cleaned and dest_coords is None):
-            raise ValueError("Location query must not be empty.")
-
-        orig, dest = await asyncio.gather(
-            self._resolve_location(origin, origin_lat, origin_lon, fallback_localities=True),
-            self._resolve_location(destination, destination_lat, destination_lon, fallback_localities=True),
+        (orig, _), (dest, _) = await asyncio.gather(
+            self._resolve_location(origin_cleaned, origin_coords, fallback_localities=True),
+            self._resolve_location(dest_cleaned, dest_coords, fallback_localities=True),
         )
 
         payload = {
@@ -522,7 +591,7 @@ class MuoversiClient:
             "toX": dest["x"],
             "toY": dest["y"],
             "rifDate": "1" if arrival_mode else "0",
-            "date": date_str,
+            "date": api_date,
             "when": time_str,
             "options": normalized_modes,
             "maxDistance": str(clamped_distance_m),
@@ -538,110 +607,44 @@ class MuoversiClient:
                 message="Unexpected non-list payload from Muoversi /solutions.",
             )
 
-        itineraries: list[dict[str, Any]] = []
-        for sol in raw:
-            if len(itineraries) >= capped_limit:
-                break
-            if not isinstance(sol, dict):
-                continue
-            sections_val = sol.get("sections")
-            sections: list[Any] = sections_val if isinstance(sections_val, list) else []
-            legs: list[dict[str, Any]] = []
-            for sec in sections:
-                if not isinstance(sec, dict):
-                    continue
-                tcode = clean_str(sec.get("transport")) or ""
-                tdesc = clean_str(sec.get("transportDescription")) or ""
-                mode = _normalize_leg_mode(tcode, tdesc)
-                raw_stops_val = sec.get("stops")
-                raw_stops: list[Any] = raw_stops_val if isinstance(raw_stops_val, list) else []
-                legs.append(
-                    {
-                        "mode": mode,
-                        "transport_description": tdesc or None,
-                        "line": clean_str(sec.get("line")),
-                        "manager": clean_str(sec.get("manager")),
-                        "departure": clean_str(sec.get("departure")) or "",
-                        "departure_time": clean_str(sec.get("departureTime")) or "",
-                        "arrival": clean_str(sec.get("arrival")) or "",
-                        "arrival_time": clean_str(sec.get("arrivalTime")) or "",
-                        "duration": clean_str(sec.get("duration")),
-                        "stops_count": sum(1 for s in raw_stops if isinstance(s, dict)),
-                        "note": clean_str(sec.get("note")),
-                    }
-                )
-
-            itineraries.append(
-                {
-                    "departure": clean_str(sol.get("departure")) or "",
-                    "departure_time": clean_str(sol.get("departureTime")) or "",
-                    "arrival": clean_str(sol.get("arrival")) or "",
-                    "arrival_time": clean_str(sol.get("arrivalTime")) or "",
-                    "duration": clean_str(sol.get("duration")),
-                    "changes": to_int(sol.get("exchangesNumber")),
-                    "transports": clean_str(sol.get("transports")),
-                    "legs": legs,
-                }
-            )
+        valid_solutions = [sol for sol in raw if isinstance(sol, dict)]
+        itineraries = [_parse_itinerary(sol) for sol in valid_solutions[:capped_limit]]
 
         return {
             "source": "muoversi",
             "origin": orig["name"],
             "destination": dest["name"],
-            "date": date_str,
+            "date": iso_date,
             "time": time_str,
             "mode": "arrival" if arrival_mode else "departure",
             "count": len(itineraries),
-            "total_available": len(raw),
+            "total_available": len(valid_solutions),
             "itineraries": itineraries,
         }
 
     async def get_notices(self, *, limit: int = 10) -> dict[str, Any]:
         """Fetch official Regione Lombardia Muoversi service notices."""
         capped_limit = clamp_limit(limit, default=10, max_limit=100)
-        raw = self._http.cache.get(_INFO_CACHE_KEY)
-        from_cache = raw is not None
-        if not from_cache:
-            raw = await self._http.get_json(
-                f"{BASE_URL}/info",
-                source="muoversi",
-                cache_ttl=None,
-            )
-
-        if isinstance(raw, dict):
-            if "notices" in raw and raw["notices"] is not None and not isinstance(raw["notices"], list):
-                raise UpstreamError(
-                    source="muoversi",
-                    message="Unexpected 'notices' format in Muoversi /info payload; expected a list.",
-                )
-            raw_notices = raw.get("notices") or []
-        elif isinstance(raw, list):
-            raw_notices = raw
-        else:
-            raise UpstreamError(
-                source="muoversi",
-                message="Unexpected payload format from Muoversi /info; expected object or list.",
-            )
-
-        if not from_cache:
-            self._http.cache.set(_INFO_CACHE_KEY, raw, 300.0)
-
-        notices: list[dict[str, str]] = []
-        for item in raw_notices:
-            if len(notices) >= capped_limit:
-                break
-            if not isinstance(item, dict):
-                continue
-            notices.append(
-                {
-                    "title": clean_str(item.get("title")) or "",
-                    "text": clean_str(item.get("description")) or clean_str(item.get("text")) or "",
-                }
-            )
+        raw = await self._http.get_json(
+            f"{BASE_URL}/info",
+            source="muoversi",
+            cache_ttl=300.0,
+            validator=_validate_notices_payload,
+        )
+        raw_notices = _extract_raw_notices(raw)
+        valid_notices = [item for item in raw_notices if isinstance(item, dict)]
+        notices = [
+            {
+                "title": clean_str(item.get("title")) or "",
+                "text": clean_str(item.get("description")) or clean_str(item.get("text")) or "",
+            }
+            for item in valid_notices[:capped_limit]
+        ]
 
         return {
             "source": "muoversi",
             "count": len(notices),
+            "total_matched": len(valid_notices),
             "notices": notices,
         }
 

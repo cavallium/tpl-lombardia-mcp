@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -10,13 +12,21 @@ from typing import Any
 import httpx
 import pytest
 
+from conftest import ChunkStream, FailingStream, make_config, open_mock_http
 from tpl_lombardia_mcp._utils import (
+    FALSY_VALUES,
+    HTML_SKIP_TAGS,
+    TRUTHY_VALUES,
+    WS_RE,
     clamp_int,
     clamp_limit,
     clean_str,
     format_error_dict,
     gather_catching_exceptions,
     get_str_field,
+    localize_rome,
+    normalize_optional_str,
+    normalize_str_or_int,
     parse_date_rome,
     parse_rome_datetime,
     parse_time_hms,
@@ -26,10 +36,19 @@ from tpl_lombardia_mcp._utils import (
     to_float,
     to_int,
     validate_coords,
+    validate_proximity,
     validate_radius_km,
 )
+from tpl_lombardia_mcp._utils import ROME_TZ as UTILS_ROME_TZ
+from tpl_lombardia_mcp._utils import UpstreamError as UtilsUpstreamError
+from tpl_lombardia_mcp._utils import fold_text as utils_fold_text
+from tpl_lombardia_mcp._utils import haversine_km as utils_haversine_km
+from tpl_lombardia_mcp._utils import rome_now as utils_rome_now
 from tpl_lombardia_mcp.config import (
     BUSONE_CLIENT_HEADER,
+    BUSONE_DISABLE_NOTE,
+    BUSONE_NON_COMMERCIAL_LICENSE,
+    BUSONE_PERSONAL_USE_CAVEAT,
     BUSONE_RT_FEEDS,
     BUSONE_USE_HEADER,
     GTFS_FEEDS,
@@ -43,23 +62,13 @@ from tpl_lombardia_mcp.http_client import (
     HttpClient,
     TTLCache,
     UpstreamError,
-    _close_and_maybe_unlink,
     _merge_headers,
-    _open_dest_file,
+    _StreamFileHandle,
     fold_text,
     haversine_km,
     rome_now,
 )
-
-
-def _make_config(tmp_path: Path, *, enable_busone: bool = True) -> Config:
-    return Config(
-        cache_dir=tmp_path / "cache",
-        enable_busone=enable_busone,
-        gtfs_ttl_hours=24.0,
-        http_timeout=5.0,
-        gtfs_download_timeout=10.0,
-    )
+from tpl_lombardia_mcp.http_client import ROME_TZ as HTTP_ROME_TZ
 
 
 class TestUtils:
@@ -176,6 +185,8 @@ class TestUtils:
             clamp_int(5, default=10, min_value=20, max_value=10)
         with pytest.raises(ValueError, match="default"):
             clamp_int(5, default=True)
+        with pytest.raises(ValueError, match="window_minutes must be an integer, not None"):
+            clamp_int(None, default=10, param_name="window_minutes", allow_none=False)
 
     def test_clamp_limit(self) -> None:
         assert clamp_limit(10) == 10
@@ -185,6 +196,8 @@ class TestUtils:
         assert clamp_limit(500, max_limit=100) == 100
         assert clamp_limit(None, default=25, max_limit=100) == 25
         assert clamp_limit(None, default=200, max_limit=50) == 50
+        with pytest.raises(ValueError, match="limit must be an integer, not None"):
+            clamp_limit(None, allow_none=False)
         with pytest.raises(ValueError, match="boolean"):
             clamp_limit(True)
         with pytest.raises(ValueError, match="boolean"):
@@ -408,18 +421,92 @@ class TestUtils:
             "source": "validation",
         }
 
+    def test_validate_proximity(self) -> None:
+        assert validate_proximity(None, None, None) == (None, None)
+        assert validate_proximity(45.4642, 9.19, None) == ((45.4642, 9.19), None)
+        assert validate_proximity(45.4642, 9.19, None, default_radius_km=1.5) == ((45.4642, 9.19), 1.5)
+        assert validate_proximity(45.4642, 9.19, 2.5, default_radius_km=1.5) == ((45.4642, 9.19), 2.5)
+
+        with pytest.raises(ValueError, match="radius_km requires both lat and lon"):
+            validate_proximity(None, None, 1.0)
+        with pytest.raises(ValueError, match="provided together"):
+            validate_proximity(45.4642, None, None)
+        with pytest.raises(ValueError, match="provided together"):
+            validate_proximity(None, 9.19, 1.0)
+        with pytest.raises(ValueError, match="> 0"):
+            validate_proximity(45.4642, 9.19, 0.0)
+        with pytest.raises(ValueError, match=r"<= 50\.0"):
+            validate_proximity(45.4642, 9.19, 60.0, max_radius_km=50.0)
+
+    def test_normalize_str_or_int(self) -> None:
+        assert normalize_str_or_int("  S01700  ", name="station_id") == "S01700"
+        assert normalize_str_or_int(12345, name="station_id") == "12345"
+        assert normalize_str_or_int(0, name="code", positive_int=False) == "0"
+        assert normalize_str_or_int(-5, name="code", positive_int=False) == "-5"
+        assert normalize_str_or_int(42, name="train_number", positive_int=True) == "42"
+        assert normalize_str_or_int("  987  ", name="train_number", positive_int=True) == "987"
+        assert normalize_str_or_int("S01700", name="station_id", positive_int=True) == "S01700"
+        assert normalize_str_or_int(None, name="station_id", required=False) is None
+        assert normalize_str_or_int("", name="station_id", required=False) is None
+        assert normalize_str_or_int("   ", name="station_id", required=False) is None
+
+        for empty in (None, "", "   "):
+            with pytest.raises(ValueError, match="station_id must not be empty"):
+                normalize_str_or_int(empty, name="station_id", required=True)
+        for bad_bool in (True, False):
+            with pytest.raises(ValueError, match="station_id must be a string or integer, not bool"):
+                normalize_str_or_int(bad_bool, name="station_id")
+        for non_pos in (0, -5, "0", " 000 ", "-5", "+0", "-0"):
+            with pytest.raises(ValueError, match="train_number must be a positive integer"):
+                normalize_str_or_int(non_pos, name="train_number", positive_int=True)
+        for bad_type in (1.5, float("nan"), ["1"], {"a": 1}):
+            with pytest.raises(ValueError, match="station_id must be a string or integer"):
+                normalize_str_or_int(bad_type, name="station_id")
+
+    def test_normalize_optional_str(self) -> None:
+        assert normalize_optional_str(None, name="query") is None
+        assert normalize_optional_str("", name="query") is None
+        assert normalize_optional_str("   \t ", name="query") is None
+        assert normalize_optional_str("  Milano Centrale  ", name="query") == "Milano Centrale"
+        for bad in (123, True, 4.5, ["a"]):
+            with pytest.raises(ValueError, match="query must be a string or None"):
+                normalize_optional_str(bad, name="query")
+
+    def test_localize_rome_and_shared_constants_reexports(self) -> None:
+        winter = localize_rome(datetime(2026, 12, 24, 14, 0, 0, tzinfo=ROME_TZ).replace(tzinfo=None))
+        assert winter.tzinfo == ROME_TZ
+        assert winter.isoformat() == "2026-12-24T14:00:00+01:00"
+
+        summer = localize_rome(datetime(2026, 7, 15, 9, 30, 0, tzinfo=ROME_TZ).replace(tzinfo=None))
+        assert summer.isoformat() == "2026-07-15T09:30:00+02:00"
+
+        ambiguous_naive = datetime(2026, 10, 25, 2, 30, 0, tzinfo=ROME_TZ).replace(tzinfo=None)
+        ambiguous_f0 = localize_rome(ambiguous_naive, fold=0)
+        ambiguous_f1 = localize_rome(ambiguous_naive, fold=1)
+        assert ambiguous_f0.isoformat() == "2026-10-25T02:30:00+02:00"
+        assert ambiguous_f1.isoformat() == "2026-10-25T02:30:00+01:00"
+
+        from_utc = localize_rome(datetime(2026, 10, 25, 1, 30, 0, tzinfo=UTC))
+        assert from_utc.isoformat() == "2026-10-25T02:30:00+01:00"
+        assert from_utc.fold == 1
+
+        # Shared constants and backwards-compatible re-exports
+        assert isinstance(FALSY_VALUES, frozenset)
+        assert set(FALSY_VALUES) == {"0", "false", "no", "off"}
+        assert isinstance(TRUTHY_VALUES, frozenset)
+        assert set(TRUTHY_VALUES) == {"1", "true", "yes", "on"}
+        assert isinstance(HTML_SKIP_TAGS, frozenset)
+        assert set(HTML_SKIP_TAGS) == {"script", "style"}
+        assert WS_RE.sub(" ", "a   b\tc") == "a b c"
+        assert UTILS_ROME_TZ is ROME_TZ is HTTP_ROME_TZ
+        assert utils_rome_now is rome_now
+        assert utils_haversine_km is haversine_km
+        assert utils_fold_text is fold_text
+        assert UtilsUpstreamError is UpstreamError
+
 
 class TestConfigAndCatalogs:
-    def test_from_env_defaults(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        for var in (
-            "TPL_LOMBARDIA_CACHE_DIR",
-            "TPL_LOMBARDIA_ENABLE_BUSONE",
-            "TPL_LOMBARDIA_GTFS_TTL_HOURS",
-            "TPL_LOMBARDIA_HTTP_TIMEOUT",
-            "TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT",
-            "XDG_CACHE_HOME",
-        ):
-            monkeypatch.delenv(var, raising=False)
+    def test_from_env_defaults(self, clean_tpl_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
 
         cfg = Config.from_env()
@@ -430,12 +517,14 @@ class TestConfigAndCatalogs:
         assert cfg.gtfs_download_timeout == 120.0
 
     @pytest.mark.parametrize("raw_val", ["0", "false", "FALSE", "no", "off"])
-    def test_from_env_disable_busone(self, monkeypatch: pytest.MonkeyPatch, raw_val: str) -> None:
+    def test_from_env_disable_busone(self, clean_tpl_env: None, monkeypatch: pytest.MonkeyPatch, raw_val: str) -> None:
         monkeypatch.setenv("TPL_LOMBARDIA_ENABLE_BUSONE", raw_val)
         cfg = Config.from_env()
         assert cfg.enable_busone is False
 
-    def test_from_env_custom_cache_dir_and_timeouts(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def test_from_env_custom_cache_dir_and_timeouts(
+        self, clean_tpl_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         custom_dir = tmp_path / "custom-gtfs-cache"
         monkeypatch.setenv("TPL_LOMBARDIA_CACHE_DIR", str(custom_dir))
         monkeypatch.setenv("TPL_LOMBARDIA_ENABLE_BUSONE", "1")
@@ -450,7 +539,7 @@ class TestConfigAndCatalogs:
         assert cfg.http_timeout == 15.0
         assert cfg.gtfs_download_timeout == 90.0
 
-    def test_from_env_invalid_values(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_from_env_invalid_values(self, clean_tpl_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TPL_LOMBARDIA_ENABLE_BUSONE", "maybe")
         with pytest.raises(ValueError, match="TPL_LOMBARDIA_ENABLE_BUSONE"):
             Config.from_env()
@@ -470,15 +559,8 @@ class TestConfigAndCatalogs:
         ],
     )
     def test_from_env_rejects_excessive_upper_bounds(
-        self, monkeypatch: pytest.MonkeyPatch, env_var: str, extreme_val: str
+        self, clean_tpl_env: None, monkeypatch: pytest.MonkeyPatch, env_var: str, extreme_val: str
     ) -> None:
-        for var in (
-            "TPL_LOMBARDIA_ENABLE_BUSONE",
-            "TPL_LOMBARDIA_GTFS_TTL_HOURS",
-            "TPL_LOMBARDIA_HTTP_TIMEOUT",
-            "TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT",
-        ):
-            monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv(env_var, extreme_val)
         with pytest.raises(ValueError, match=f"{env_var}.*<="):
             Config.from_env()
@@ -493,12 +575,8 @@ class TestConfigAndCatalogs:
         ],
     )
     def test_from_env_rejects_non_finite_floats(
-        self, monkeypatch: pytest.MonkeyPatch, env_var: str, bad_float: str
+        self, clean_tpl_env: None, monkeypatch: pytest.MonkeyPatch, env_var: str, bad_float: str
     ) -> None:
-        monkeypatch.delenv("TPL_LOMBARDIA_ENABLE_BUSONE", raising=False)
-        monkeypatch.delenv("TPL_LOMBARDIA_GTFS_TTL_HOURS", raising=False)
-        monkeypatch.delenv("TPL_LOMBARDIA_HTTP_TIMEOUT", raising=False)
-        monkeypatch.delenv("TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT", raising=False)
         monkeypatch.setenv(env_var, bad_float)
         with pytest.raises(ValueError, match=f"{env_var}.*finite"):
             Config.from_env()
@@ -528,8 +606,10 @@ class TestConfigAndCatalogs:
         assert non_commercial == {"brescia", "autoguidovie", "starmobility", "asf", "trenitalia"}
 
         for fid in ("arriva", "italo"):
-            assert "X-BusOne-Use: personal" in GTFS_FEEDS[fid].license
-            assert "TPL_LOMBARDIA_ENABLE_BUSONE=0" in GTFS_FEEDS[fid].license
+            assert GTFS_FEEDS[fid].license == BUSONE_PERSONAL_USE_CAVEAT
+            assert BUSONE_DISABLE_NOTE in GTFS_FEEDS[fid].license
+        for fid in ("brescia", "autoguidovie", "starmobility", "asf", "trenitalia"):
+            assert GTFS_FEEDS[fid].license == BUSONE_NON_COMMERCIAL_LICENSE
 
         atm_dict = GTFS_FEEDS["atm"].to_dict()
         assert atm_dict["feed_id"] == "atm"
@@ -541,15 +621,20 @@ class TestConfigAndCatalogs:
         assert len(BUSONE_RT_FEEDS) == 5
         assert set(BUSONE_RT_FEEDS.keys()) == expected_slugs
         assert BUSONE_RT_FEEDS["arriva"].commercial_allowed is True
-        assert "X-BusOne-Use: personal" in BUSONE_RT_FEEDS["arriva"].attribution
-        assert "Brescia/Garda/Cremona" in BUSONE_RT_FEEDS["arriva"].name
+        assert BUSONE_RT_FEEDS["arriva"].attribution == "BusOne (https://busone.app) / Arriva Italia"
+        assert BUSONE_RT_FEEDS["arriva"].license == BUSONE_PERSONAL_USE_CAVEAT
+        assert BUSONE_DISABLE_NOTE in BUSONE_RT_FEEDS["arriva"].license
+        assert BUSONE_RT_FEEDS["arriva"].to_dict()["license"] == BUSONE_PERSONAL_USE_CAVEAT
         for slug in ("brescia", "autoguidovie", "starmobility", "asf"):
             spec = BUSONE_RT_FEEDS[slug]
             assert spec.commercial_allowed is False
+            assert spec.license == BUSONE_NON_COMMERCIAL_LICENSE
             assert spec.trip_updates_url.endswith("/gtfs-rt/trip-updates.json")
             assert spec.vehicle_positions_url.endswith("/gtfs-rt/vehicle-positions.json")
             assert "BusOne" in spec.attribution
-            assert spec.to_dict()["slug"] == slug
+            spec_dict = spec.to_dict()
+            assert spec_dict["slug"] == slug
+            assert spec_dict["license"] == BUSONE_NON_COMMERCIAL_LICENSE
 
     def test_operator_coverage_non_empty_and_copy_isolation(self) -> None:
         assert len(OPERATOR_COVERAGE) >= 10
@@ -573,7 +658,7 @@ class TestConfigAndCatalogs:
         assert OPERATOR_COVERAGE[0]["operator"] == original_operator
         assert len(OPERATOR_COVERAGE) == len(copied) + 1
 
-        # Verify documented coverage accuracy details
+        # Verify documented coverage metadata invariants
         by_op = {row["operator"]: row for row in OPERATOR_COVERAGE}
         autoguidovie_row = next(r for k, r in by_op.items() if k.startswith("Autoguidovie"))
         for slug in ("cremona", "milanosudest", "monzabrianza", "crema", "paderno", "milanosudovest"):
@@ -584,15 +669,19 @@ class TestConfigAndCatalogs:
         assert "viaggiatreno.it" in trenord_row["gaps_and_reasons"]
         assert "search_rail_stations" in trenord_row["gaps_and_reasons"]
         trenitalia_row = next(r for k, r in by_op.items() if k.startswith("Trenitalia"))
-        assert "plan_rail_trip" in trenitalia_row["gaps_and_reasons"]
-        assert "gtfs_stop_ephemeris('trenitalia')" in trenitalia_row["gaps_and_reasons"]
-        assert "get_trenord_direttrici" not in trenitalia_row["gaps_and_reasons"]
-        assert "gtfs_stop_ephemeris('trenord')" not in trenitalia_row["gaps_and_reasons"]
+        trenitalia_gaps = trenitalia_row["gaps_and_reasons"]
+        assert "search_rail_stations" in trenitalia_gaps
+        assert "Trenord" in trenitalia_gaps
+        assert "Lombardia" in trenitalia_gaps
+        assert "plan_rail_trip" in trenitalia_gaps
+        assert "gtfs_stop_ephemeris('trenitalia')" in trenitalia_gaps
+        assert "get_trenord_direttrici" not in trenitalia_gaps
+        assert "gtfs_stop_ephemeris('trenord')" not in trenitalia_gaps
 
         # Arriva feed accuracy: Cremona & Brescia covered, minimal Bergamo, no Lecco
-        assert "no Lecco" in GTFS_FEEDS["arriva"].name
         assert "Arriva Lecco" not in GTFS_FEEDS["arriva"].operators
-        assert "no Lecco" in BUSONE_RT_FEEDS["arriva"].name
+        assert "no Lecco" in GTFS_FEEDS["arriva"].bacino
+        assert "no Lecco" in BUSONE_RT_FEEDS["arriva"].bacino
         bergamo_arriva = next(r for r in OPERATOR_COVERAGE if r["bacino"] == "Bergamo" and "Arriva" in r["operator"])
         assert bergamo_arriva["static_gtfs"].startswith("partial")
         lecco_row = next(r for r in OPERATOR_COVERAGE if "Linee Lecco" in r["operator"])
@@ -702,13 +791,13 @@ class TestPureHelpers:
 
 class TestHttpClient:
     async def test_busone_headers_enabled_and_disabled(self, tmp_path: Path) -> None:
-        enabled_http = HttpClient(_make_config(tmp_path, enable_busone=True))
+        enabled_http = HttpClient(make_config(tmp_path, enable_busone=True))
         headers = enabled_http.busone_headers()
         assert headers["X-BusOne-Client"] == BUSONE_CLIENT_HEADER
         assert headers["X-BusOne-Use"] == BUSONE_USE_HEADER
         await enabled_http.aclose()
 
-        disabled_http = HttpClient(_make_config(tmp_path, enable_busone=False))
+        disabled_http = HttpClient(make_config(tmp_path, enable_busone=False))
         with pytest.raises(UpstreamError) as exc_info:
             disabled_http.busone_headers()
         assert exc_info.value.source == "busone"
@@ -721,12 +810,12 @@ class TestHttpClient:
             return httpx.Response(200, json={"ok": True})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             await http.aclose()
             assert not raw.is_closed
             assert await http.get_json("https://example.it/ping", source="test") == {"ok": True}
 
-        owned = HttpClient(_make_config(tmp_path))
+        owned = HttpClient(make_config(tmp_path))
         await owned.aclose()
         assert owned._client.is_closed
 
@@ -742,7 +831,7 @@ class TestHttpClient:
             return httpx.Response(404)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             data = await http.get_json("https://example.it/start", source="test")
             assert data == {"status": "ok"}
             assert seen_urls == [
@@ -761,7 +850,7 @@ class TestHttpClient:
             return httpx.Response(200, json={"preserved": True})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             data = await http.get_json(
                 "https://example.it/api/search",
                 source="test",
@@ -782,7 +871,7 @@ class TestHttpClient:
             return httpx.Response(200, json={"downgraded": True})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             res = await http.post_json(
                 "https://example.it/submit",
                 source="test",
@@ -801,7 +890,7 @@ class TestHttpClient:
             return httpx.Response(302, headers={"Location": "https://example.it:notaport/bad"})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             with pytest.raises(UpstreamError, match="Invalid URL"):
                 await http.get_json("https://example.it:notaport/bad", source="test")
             with pytest.raises(UpstreamError, match=r"Invalid (redirect Location|URL in location header)"):
@@ -812,7 +901,7 @@ class TestHttpClient:
             return httpx.Response(302, headers={"Location": "http://insecure.example.it/data"})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             with pytest.raises(UpstreamError) as exc_info:
                 await http.get_json("https://example.it/start", source="test")
             assert "non-HTTPS" in exc_info.value.message
@@ -822,7 +911,7 @@ class TestHttpClient:
             return httpx.Response(200, json={})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             with pytest.raises(UpstreamError, match="non-HTTPS"):
                 await http.get_text("http://example.it/plain", source="test")
 
@@ -834,20 +923,12 @@ class TestHttpClient:
             return httpx.Response(302, headers={"Location": f"https://example.it/hop/{hop[0]}"})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             with pytest.raises(UpstreamError, match=f"maximum redirects \\({MAX_REDIRECTS}\\)"):
                 await http.get_json("https://example.it/hop/0", source="test")
             assert hop[0] == MAX_REDIRECTS + 1
 
     async def test_max_bytes_rejected_by_content_length_and_body(self, tmp_path: Path) -> None:
-        class _ChunkStream(httpx.AsyncByteStream):
-            def __init__(self, chunks: list[bytes]) -> None:
-                self._chunks = chunks
-
-            async def __aiter__(self):
-                for chunk in self._chunks:
-                    yield chunk
-
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/declared":
                 return httpx.Response(
@@ -856,10 +937,9 @@ class TestHttpClient:
                     headers={"Content-Length": "9999"},
                 )
             # No Content-Length header -> exercises streaming byte-counter cap
-            return httpx.Response(200, stream=_ChunkStream([b"x" * 60, b"y" * 60]))
+            return httpx.Response(200, stream=ChunkStream([b"x" * 60, b"y" * 60]))
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+        async with open_mock_http(handler, tmp_path=tmp_path) as http:
             with pytest.raises(UpstreamError, match="Content-Length"):
                 await http.get_text("https://example.it/declared", source="test", max_bytes=100)
             with pytest.raises(UpstreamError, match="exceeded maximum allowed size"):
@@ -875,7 +955,7 @@ class TestHttpClient:
             return httpx.Response(200, json={"ok": True})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             res = await http.get_json(
                 "https://a.example.it/start",
                 source="test",
@@ -900,7 +980,7 @@ class TestHttpClient:
             return httpx.Response(502)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             with pytest.raises(UpstreamError, match="Failed to decode JSON"):
                 await http.get_json("https://example.it/bad-json", source="test")
             with pytest.raises(UpstreamError) as exc_info:
@@ -920,7 +1000,7 @@ class TestHttpClient:
             return httpx.Response(200, json={"posted": True})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             r1 = await http.get_json(
                 "https://example.it/data",
                 source="test",
@@ -969,7 +1049,7 @@ class TestHttpClient:
             )
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             t1 = await http.get_text("https://example.it/feed.xml", source="test", cache_ttl=60.0)
             t2 = await http.get_text("https://example.it/feed.xml", source="test", cache_ttl=60.0)
             assert t1 == "<?xml version='1.0'?><rss/>"
@@ -978,14 +1058,6 @@ class TestHttpClient:
             assert calls[0] == 1
 
     async def test_stream_to_file_ok_304_and_max_bytes_cleanup(self, tmp_path: Path) -> None:
-        class _ChunkStream(httpx.AsyncByteStream):
-            def __init__(self, chunks: list[bytes]) -> None:
-                self._chunks = chunks
-
-            async def __aiter__(self):
-                for chunk in self._chunks:
-                    yield chunk
-
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/feed.zip":
                 if request.headers.get("if-none-match") == '"v1"':
@@ -996,12 +1068,10 @@ class TestHttpClient:
                     headers={"ETag": '"v1"', "Last-Modified": "Thu, 24 Dec 2026 10:00:00 GMT"},
                 )
             if request.url.path == "/huge.zip":
-                return httpx.Response(200, stream=_ChunkStream([b"A" * 60, b"B" * 60]))
+                return httpx.Response(200, stream=ChunkStream([b"A" * 60, b"B" * 60]))
             return httpx.Response(404)
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
-
+        async with open_mock_http(handler, tmp_path=tmp_path) as http:
             dest = tmp_path / "dl" / "feed.zip"
             meta = await http.stream_to_file("https://example.it/feed.zip", dest, source="gtfs")
             assert meta["status_code"] == 200
@@ -1033,28 +1103,24 @@ class TestHttpClient:
     async def test_stream_to_file_cleanup_on_timeout_cancelled_and_oserror(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        class _FailingStream(httpx.AsyncByteStream):
-            def __init__(self, exc: BaseException) -> None:
-                self._exc = exc
-
-            async def __aiter__(self):
-                yield b"partial-data"
-                raise self._exc
-
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/req-timeout":
                 raise httpx.ReadTimeout("request timed out")
             if request.url.path == "/stream-timeout":
-                return httpx.Response(200, stream=_FailingStream(httpx.ReadTimeout("stream timed out")))
+                return httpx.Response(
+                    200,
+                    stream=FailingStream(httpx.ReadTimeout("stream timed out"), initial_chunk=b"partial-data"),
+                )
             if request.url.path == "/cancel":
-                return httpx.Response(200, stream=_FailingStream(asyncio.CancelledError()))
+                return httpx.Response(
+                    200,
+                    stream=FailingStream(asyncio.CancelledError(), initial_chunk=b"partial-data"),
+                )
             if request.url.path == "/ok":
                 return httpx.Response(200, content=b"disk-write-will-fail")
             return httpx.Response(404)
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
-
+        async with open_mock_http(handler, tmp_path=tmp_path) as http:
             # 1. Request-phase timeout uses TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT hint
             dest_req_to = tmp_path / "dl" / "req_timeout.zip"
             with pytest.raises(UpstreamError) as req_exc:
@@ -1078,7 +1144,7 @@ class TestHttpClient:
             assert not dest_cancel.exists()
 
             # 4. OSError during disk write cleans up partial file
-            real_open = _open_dest_file
+            real_open_raw = _StreamFileHandle._open_raw
 
             class _FailingWriteFile:
                 def __init__(self, inner: Any) -> None:
@@ -1090,13 +1156,10 @@ class TestHttpClient:
                 def close(self) -> None:
                     self._inner.close()
 
-            def _open_failing_file(dest_path: Path, opened: list[Any]) -> Any:
-                fh = real_open(dest_path, [])
-                wrapped = _FailingWriteFile(fh)
-                opened.append(wrapped)
-                return wrapped
+            def _open_failing_file(self_handle: _StreamFileHandle) -> Any:
+                return _FailingWriteFile(real_open_raw(self_handle))
 
-            monkeypatch.setattr("tpl_lombardia_mcp.http_client._open_dest_file", _open_failing_file)
+            monkeypatch.setattr(_StreamFileHandle, "_open_raw", _open_failing_file)
             dest_oserr = tmp_path / "dl" / "oserr.zip"
             with pytest.raises(OSError, match="No space left on device"):
                 await http.stream_to_file("https://example.it/ok", dest_oserr, source="gtfs")
@@ -1113,7 +1176,7 @@ class TestHttpClient:
             return httpx.Response(200, content=payloads[request.url.path])
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             for path in payloads:
                 with pytest.raises(UpstreamError, match="Failed to decode JSON"):
                     await http.get_json(f"https://example.it{path}", source="test")
@@ -1138,31 +1201,49 @@ class TestHttpClient:
             return httpx.Response(302, headers={"Location": "   "})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             with pytest.raises(UpstreamError, match="Empty redirect Location"):
                 await http.get_json("https://example.it/start", source="test")
             assert calls == 1
 
-    async def test_close_and_maybe_unlink_suppresses_oserror_and_open_cancel_cleanup(
+    async def test_stream_file_handle_abort_suppresses_errors_and_open_cancel_cleanup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # 1. _close_and_maybe_unlink suppresses OSError on both close() and unlink()
+        # 1. abort_cleanup suppresses OSError and ValueError on close() and OSError on unlink()
         class _BrokenFile:
             def close(self) -> None:
                 raise OSError("close failed")
 
         dest_dir = tmp_path / "cannot_unlink_dir"
         dest_dir.mkdir()
-        _close_and_maybe_unlink(_BrokenFile(), dest_dir, unlink=True)  # type: ignore[arg-type]
+        broken_handle = _StreamFileHandle(dest_dir)
+        broken_handle._fh = _BrokenFile()  # type: ignore[assignment]
+        broken_handle._opened = True
+        broken_handle.abort_cleanup(unlink=True)
 
-        # 2. CancelledError arriving during asyncio.to_thread(_open_dest_file, ...) after file opened
+        # Late open() / write() after abort_cleanup() are safe no-ops
+        late_dest = tmp_path / "dl" / "never_created.zip"
+        late_handle = _StreamFileHandle(late_dest)
+        late_handle.abort_cleanup(unlink=True)
+        late_handle.open()
+        late_handle.write(b"ignored")
+        assert not late_dest.exists()
+
+        # 2. CancelledError arriving during asyncio.to_thread(handle.open) after file opened
         real_to_thread = asyncio.to_thread
+        real_open_raw = _StreamFileHandle._open_raw
         opened_fhs: list[Any] = []
 
+        def _tracking_open_raw(self_handle: _StreamFileHandle) -> Any:
+            fh = real_open_raw(self_handle)
+            opened_fhs.append(fh)
+            return fh
+
+        monkeypatch.setattr(_StreamFileHandle, "_open_raw", _tracking_open_raw)
+
         async def _cancel_after_open(func: Any, *args: Any, **kwargs: Any) -> Any:
-            if func is _open_dest_file:
-                fh = _open_dest_file(*args, **kwargs)
-                opened_fhs.append(fh)
+            if getattr(func, "__name__", None) == "open":
+                func(*args, **kwargs)
                 raise asyncio.CancelledError()
             return await real_to_thread(func, *args, **kwargs)
 
@@ -1172,7 +1253,7 @@ class TestHttpClient:
             return httpx.Response(200, content=b"payload")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             dest = tmp_path / "dl" / "cancel_open.zip"
             with pytest.raises(asyncio.CancelledError):
                 await http.stream_to_file("https://example.it/file.zip", dest, source="gtfs")
@@ -1188,7 +1269,7 @@ class TestHttpClient:
             return httpx.Response(200, content=b'{"items": [1, 2], "meta": {"ok": true}}')
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             url = "https://example.it/shared"
             j1 = await http.get_json(url, source="test", cache_ttl=60.0)
             assert j1 == {"items": [1, 2], "meta": {"ok": True}}
@@ -1223,7 +1304,7 @@ class TestHttpClient:
             return httpx.Response(status_code, content=b"" if status_code == 204 else b"partial")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
 
             with pytest.raises(UpstreamError) as j_exc:
                 await http.get_json("https://example.it/res", source="test")
@@ -1256,7 +1337,7 @@ class TestHttpClient:
             return httpx.Response(200, json={"ok": True})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
 
             with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
                 await http.get_json("https://example.it/a", source="test", max_bytes=bad_max_bytes)
@@ -1286,41 +1367,25 @@ class TestHttpClient:
             return httpx.Response(200, content=deep)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
+            http = HttpClient(make_config(tmp_path), client=raw)
             with pytest.raises(UpstreamError, match="Failed to decode JSON"):
                 await http.get_json("https://example.it/deep", source="test")
             with pytest.raises(UpstreamError, match="Failed to decode JSON"):
                 await http.post_json("https://example.it/deep", source="test", json_body={})
 
     async def test_stream_errors_mid_stream_and_multichunk_flush(self, tmp_path: Path) -> None:
-        class _FailingStream(httpx.AsyncByteStream):
-            def __init__(self, exc: BaseException) -> None:
-                self._exc = exc
-
-            async def __aiter__(self):
-                yield b"partial"
-                raise self._exc
-
-        class _ChunkStream(httpx.AsyncByteStream):
-            def __init__(self, chunks: list[bytes]) -> None:
-                self._chunks = chunks
-
-            async def __aiter__(self):
-                for chunk in self._chunks:
-                    yield chunk
-
         big_chunks = [b"A" * 150_000, b"B" * 150_000, b"C" * 10_000]
 
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
             if path == "/read-timeout":
-                return httpx.Response(200, stream=_FailingStream(httpx.ReadTimeout("read timed out")))
+                return httpx.Response(200, stream=FailingStream(httpx.ReadTimeout("read timed out")))
             if path == "/read-http-err":
-                return httpx.Response(200, stream=_FailingStream(httpx.RemoteProtocolError("broken pipe")))
+                return httpx.Response(200, stream=FailingStream(httpx.RemoteProtocolError("broken pipe")))
             if path == "/read-stream-err":
-                return httpx.Response(200, stream=_FailingStream(httpx.StreamClosed()))
+                return httpx.Response(200, stream=FailingStream(httpx.StreamClosed()))
             if path == "/big":
-                return httpx.Response(200, stream=_ChunkStream(big_chunks))
+                return httpx.Response(200, stream=ChunkStream(big_chunks))
             if path == "/bad-charset":
                 return httpx.Response(
                     200,
@@ -1331,9 +1396,7 @@ class TestHttpClient:
                 return httpx.Response(503, content=b"unavailable")
             return httpx.Response(404)
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
-            http = HttpClient(_make_config(tmp_path), client=raw)
-
+        async with open_mock_http(handler, tmp_path=tmp_path) as http:
             # Mid-stream TimeoutException / HTTPError / StreamError in _read_bounded_bytes
             with pytest.raises(UpstreamError) as to_exc:
                 await http.get_text("https://example.it/read-timeout", source="test")
@@ -1373,3 +1436,187 @@ class TestHttpClient:
             with pytest.raises(UpstreamError) as post_exc:
                 await http.post_json("https://example.it/post-fail", source="test", json_body={"x": 1})
             assert post_exc.value.status_code == 503
+
+    async def test_stream_to_file_cancellation_race_slow_write_and_slow_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"chunk-payload-data")
+
+        # 1. Slow in-flight write() when CancelledError fires: serialized by lock, no RuntimeError/ValueError
+        write_entered = threading.Event()
+        write_errors: list[BaseException] = []
+        opened_fhs: list[Any] = []
+        real_open_raw = _StreamFileHandle._open_raw
+
+        class _SlowWriteFile:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            @property
+            def closed(self) -> bool:
+                return bool(self._inner.closed)
+
+            def write(self, data: bytes) -> int:
+                write_entered.set()
+                time.sleep(0.05)
+                try:
+                    return int(self._inner.write(data))
+                except BaseException as exc:  # pragma: no cover - regression guard
+                    write_errors.append(exc)
+                    raise
+
+            def close(self) -> None:
+                self._inner.close()
+
+        def _open_slow_write(self_handle: _StreamFileHandle) -> Any:
+            fh = _SlowWriteFile(real_open_raw(self_handle))
+            opened_fhs.append(fh)
+            return fh
+
+        monkeypatch.setattr(_StreamFileHandle, "_open_raw", _open_slow_write)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(make_config(tmp_path), client=raw)
+            dest_write = tmp_path / "dl" / "race_write.zip"
+            task = asyncio.create_task(http.stream_to_file("https://example.it/file.zip", dest_write, source="gtfs"))
+            await asyncio.to_thread(write_entered.wait, 5.0)
+            assert write_entered.is_set()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert write_errors == []
+            assert len(opened_fhs) == 1
+            assert opened_fhs[0].closed is True
+            assert not dest_write.exists()
+
+        # 2. Slow in-flight _open_raw() when CancelledError fires: immediately closed & unlinked
+        open_entered = threading.Event()
+        slow_opened_fhs: list[Any] = []
+
+        def _slow_open_raw(self_handle: _StreamFileHandle) -> Any:
+            open_entered.set()
+            time.sleep(0.05)
+            fh = real_open_raw(self_handle)
+            slow_opened_fhs.append(fh)
+            return fh
+
+        monkeypatch.setattr(_StreamFileHandle, "_open_raw", _slow_open_raw)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(make_config(tmp_path), client=raw)
+            dest_open = tmp_path / "dl" / "race_open.zip"
+            task2 = asyncio.create_task(http.stream_to_file("https://example.it/file.zip", dest_open, source="gtfs"))
+            await asyncio.to_thread(open_entered.wait, 5.0)
+            assert open_entered.is_set()
+            task2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task2
+            assert len(slow_opened_fhs) == 1
+            assert slow_opened_fhs[0].closed is True
+            assert not dest_open.exists()
+
+    async def test_non_ascii_request_header_wrapped_as_upstream_error(self, tmp_path: Path) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"ok": True})
+
+        bad_headers = {"If-None-Match": "\xe9"}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(make_config(tmp_path), client=raw)
+            with pytest.raises(UpstreamError, match="Failed to build HTTP request"):
+                await http.get_json("https://example.it/data", source="test", headers=bad_headers)
+            with pytest.raises(UpstreamError, match="Failed to build HTTP request"):
+                await http.get_text("https://example.it/data", source="test", headers=bad_headers)
+            with pytest.raises(UpstreamError, match="Failed to build HTTP request"):
+                await http.stream_to_file(
+                    "https://example.it/feed.zip",
+                    tmp_path / "dl" / "non_ascii.zip",
+                    source="gtfs",
+                    headers=bad_headers,
+                )
+
+    async def test_get_json_and_get_text_validator_prevents_cache_poisoning(self, tmp_path: Path) -> None:
+        json_calls = [0]
+        text_calls = [0]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/items.json":
+                json_calls[0] += 1
+                if json_calls[0] == 1:
+                    return httpx.Response(200, content=b'{"wrong": true}')
+                return httpx.Response(200, content=b'{"items": [1, 2]}')
+            if request.url.path == "/feed.xml":
+                text_calls[0] += 1
+                if text_calls[0] == 1:
+                    return httpx.Response(200, content=b"<html>WAF block</html>")
+                return httpx.Response(200, content=b"<rss><channel/></rss>")
+            return httpx.Response(404)
+
+        def _validate_json(payload: Any) -> None:
+            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                raise UpstreamError("test", "Missing items list")
+
+        def _validate_text(body: str) -> None:
+            if not body.lstrip().startswith("<rss"):
+                raise UpstreamError("test", "Expected RSS payload")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(make_config(tmp_path), client=raw)
+
+            # Invalid JSON response raises UpstreamError and does NOT poison cache
+            with pytest.raises(UpstreamError, match="Missing items list"):
+                await http.get_json(
+                    "https://example.it/items.json",
+                    source="test",
+                    cache_ttl=60.0,
+                    validator=_validate_json,
+                )
+            assert json_calls[0] == 1
+
+            # Next call fetches fresh valid response and caches immutable bytes
+            first_valid = await http.get_json(
+                "https://example.it/items.json",
+                source="test",
+                cache_ttl=60.0,
+                validator=_validate_json,
+            )
+            assert first_valid == {"items": [1, 2]}
+            assert json_calls[0] == 2
+
+            # Caller mutation does not corrupt cached bytes on subsequent cache hit
+            first_valid["items"].append(999)
+            second_valid = await http.get_json(
+                "https://example.it/items.json",
+                source="test",
+                cache_ttl=60.0,
+                validator=_validate_json,
+            )
+            assert second_valid == {"items": [1, 2]}
+            assert json_calls[0] == 2
+
+            # Invalid text response raises UpstreamError and does NOT poison cache
+            with pytest.raises(UpstreamError, match="Expected RSS payload"):
+                await http.get_text(
+                    "https://example.it/feed.xml",
+                    source="test",
+                    cache_ttl=60.0,
+                    validator=_validate_text,
+                )
+            assert text_calls[0] == 1
+
+            # Valid text response is cached and reused on subsequent hit
+            t1 = await http.get_text(
+                "https://example.it/feed.xml",
+                source="test",
+                cache_ttl=60.0,
+                validator=_validate_text,
+            )
+            t2 = await http.get_text(
+                "https://example.it/feed.xml",
+                source="test",
+                cache_ttl=60.0,
+                validator=_validate_text,
+            )
+            assert t1 == "<rss><channel/></rss>"
+            assert t2 == t1
+            assert text_calls[0] == 2

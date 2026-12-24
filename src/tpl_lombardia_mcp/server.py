@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -14,9 +14,14 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import __version__
-from ._utils import format_error_dict, parse_rome_datetime
+from ._utils import format_error_dict
 from .alerts import AlertsClient
-from .config import BUSONE_RT_FEEDS, GTFS_FEEDS, Config, get_operator_coverage
+from .config import (
+    BUSONE_DISABLE_NOTE,
+    BUSONE_RT_FEEDS,
+    Config,
+    get_operator_coverage,
+)
 from .gtfs import GtfsEngine
 from .http_client import HttpClient, UpstreamError
 from .muoversi import MuoversiClient
@@ -75,15 +80,6 @@ class AppContext:
     alerts: AlertsClient
 
 
-def _parse_rome_datetime(date_str: str | None, time_str: str | None) -> datetime | None:
-    """Parse optional date (YYYY-MM-DD or DD/MM/YYYY) and time (HH:MM[:SS]) in Europe/Rome."""
-    date_blank = date_str is None or (isinstance(date_str, str) and not date_str.strip())
-    time_blank = time_str is None or (isinstance(time_str, str) and not time_str.strip())
-    if date_blank and time_blank:
-        return None
-    return parse_rome_datetime(date_str, time_str)
-
-
 def _get_app_context(ctx: Context[AppContext, Any]) -> AppContext:
     app_ctx = ctx.request_context.lifespan_context
     if not isinstance(app_ctx, AppContext):
@@ -99,21 +95,17 @@ async def _run_tool(fn: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, An
         return {"error": format_error_dict(exc, default_source="input")}
 
 
+_BUSONE_PROXY_CAVEAT = (
+    "Upstream BusOne permits commercial use with attribution only for arriva and italo "
+    f"(all other BusOne feeds are personal/non-commercial/NGO only); {BUSONE_DISABLE_NOTE}"
+)
+
+
 def _format_busone_note(enabled: bool) -> str:
     """Describe runtime BusOne proxy status and commercial-use caveats."""
     if enabled:
-        return (
-            "BusOne proxy is enabled with X-BusOne-Use: personal hardcoded (no commercial header mode). "
-            "Setting TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables ALL BusOne-proxied feeds "
-            "(including 'arriva' and 'italo', even though upstream BusOne permits commercial use for "
-            "those two with attribution)."
-        )
-    return (
-        "BusOne proxy is disabled (TPL_LOMBARDIA_ENABLE_BUSONE=0), globally disabling ALL "
-        "BusOne-proxied feeds (including 'arriva' and 'italo', even though upstream BusOne permits "
-        "commercial use for those two with attribution; this server hardcodes X-BusOne-Use: personal "
-        "with no commercial header mode). Only official feeds and native public APIs are active."
-    )
+        return f"BusOne proxy is enabled. {_BUSONE_PROXY_CAVEAT}."
+    return f"BusOne proxy is disabled. {_BUSONE_PROXY_CAVEAT}. Only official feeds and native public APIs are active."
 
 
 def _build_app_context(cfg: Config, http: HttpClient) -> AppContext:
@@ -150,16 +142,10 @@ def _register_coverage_tools(server: MCPServer[AppContext]) -> None:
         app = _get_app_context(ctx)
 
         async def _op() -> dict[str, Any]:
-            if include_cache_status:
-                gtfs_feeds = await asyncio.to_thread(app.gtfs.list_feeds_status)
-            else:
-                gtfs_feeds = [
-                    {
-                        **spec.to_dict(),
-                        "enabled": (not spec.requires_busone) or app.config.enable_busone,
-                    }
-                    for spec in GTFS_FEEDS.values()
-                ]
+            gtfs_feeds = await asyncio.to_thread(
+                app.gtfs.list_feeds_status,
+                include_cache_status=include_cache_status,
+            )
             return {
                 "version": __version__,
                 "busone_enabled": app.config.enable_busone,
@@ -376,17 +362,15 @@ def _register_rail_tools(server: MCPServer[AppContext]) -> None:
     ) -> dict[str, Any]:
         """Get live departures or arrivals board for a rail station (S-code or name) via ViaggiaTreno."""
         app = _get_app_context(ctx)
-
-        async def _op() -> dict[str, Any]:
-            dt = _parse_rome_datetime(date, time)
-            return await app.rail.get_station_board(
-                station,
+        return await _run_tool(
+            lambda: app.rail.get_station_board(
+                station=station,
                 board_type=board_type,
-                dt=dt,
+                date=date,
+                time=time,
                 limit=limit,
             )
-
-        return await _run_tool(_op)
+        )
 
     @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_train_status(
@@ -421,7 +405,7 @@ def _register_rail_tools(server: MCPServer[AppContext]) -> None:
             str | None,
             Field(description="Departure time in Europe/Rome (HH:MM or HH:MM:SS; defaults to now)."),
         ] = None,
-        adults: Annotated[int, Field(description="Number of adult passengers (>= 1).")] = 1,
+        adults: Annotated[int, Field(description="Number of adult passengers (1..20).")] = 1,
         regional_only: Annotated[bool, Field(description="Restrict itineraries to regional/suburban trains.")] = False,
         direct_only: Annotated[bool, Field(description="Restrict itineraries to direct trains only.")] = False,
         limit: Annotated[int, Field(description="Maximum number of itineraries to return (1..20).")] = 5,
@@ -481,11 +465,11 @@ def _register_realtime_bus_tools(server: MCPServer[AppContext]) -> None:
             Field(description="GTFS-RT section(s) to fetch: 'both', 'trip_updates', or 'vehicle_positions'."),
         ] = "both",
         route_id: Annotated[
-            str | None,
+            str | int | None,
             Field(description="Optional case-insensitive route_id substring filter."),
         ] = None,
-        stop_id: Annotated[str | None, Field(description="Optional exact stop_id filter.")] = None,
-        trip_id: Annotated[str | None, Field(description="Optional exact trip_id filter.")] = None,
+        stop_id: Annotated[str | int | None, Field(description="Optional exact stop_id filter.")] = None,
+        trip_id: Annotated[str | int | None, Field(description="Optional exact trip_id filter.")] = None,
         lat: Annotated[
             float | None,
             Field(
@@ -509,7 +493,8 @@ def _register_realtime_bus_tools(server: MCPServer[AppContext]) -> None:
             Field(
                 description=(
                     "Optional max distance in km (> 0 and <= 500) for vehicle_positions filtering "
-                    "(requires lat and lon; rejected when data_type='trip_updates')."
+                    "(requires lat and lon; rejected when data_type='trip_updates'); "
+                    "when omitted with lat and lon, sorts vehicle_positions by distance with no radius cutoff."
                 )
             ),
         ] = None,
@@ -534,7 +519,7 @@ def _register_realtime_bus_tools(server: MCPServer[AppContext]) -> None:
     @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_apam_realtime(
         ctx: Context[AppContext, Any],
-        stop: Annotated[str, Field(description="APAM Mantova stop name or stop code.")],
+        stop: Annotated[str | int, Field(description="APAM Mantova stop name or stop code.")],
         date: Annotated[
             str | None,
             Field(description="Query date in Europe/Rome (YYYY-MM-DD or DD/MM/YYYY; defaults to today)."),
@@ -560,7 +545,7 @@ def _register_realtime_bus_tools(server: MCPServer[AppContext]) -> None:
     async def get_bikemi_stations(
         ctx: Context[AppContext, Any],
         query: Annotated[
-            str | None,
+            str | int | None,
             Field(description="Optional station name, address, or station_id filter."),
         ] = None,
         lat: Annotated[
@@ -619,7 +604,7 @@ def _register_alert_tools(server: MCPServer[AppContext]) -> None:
     ) -> dict[str, Any]:
         """Aggregate live alerts & ATM Metro M1-M5 status (atm, trenord, autoguidovie, navigazione_laghi, muoversi)."""
         app = _get_app_context(ctx)
-        source_list = [str(s) for s in sources] if sources is not None else None
+        source_list: list[str] | None = list(sources) if sources is not None else None
         return await _run_tool(
             lambda: app.alerts.get_lombardia_alerts(
                 sources=source_list,
@@ -639,10 +624,10 @@ def _register_gtfs_tools(server: MCPServer[AppContext]) -> None:
             Field(description="Entity kind to search: 'stops' or 'routes'."),
         ] = "stops",
         query: Annotated[
-            str | None,
+            str | int | None,
             Field(
                 description=(
-                    "Optional text filter matching stop_id/stop_code/stop_name or "
+                    "Optional text or numeric filter matching stop_id/stop_code/stop_name or "
                     "route_id/route_short_name/route_long_name."
                 )
             ),
@@ -802,8 +787,22 @@ def create_server(
     return server
 
 
-def main() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tpl-lombardia-mcp",
+        description="MCP server for Lombardia, Milano, and Italian regional/national public transport (stdio).",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
     """Run the tpl-lombardia-mcp server over stdio transport."""
+    _build_arg_parser().parse_args(argv)
     create_server().run(transport="stdio")
 
 

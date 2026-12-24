@@ -1,4 +1,4 @@
-"""Shared HTTP client with secure HTTPS-only redirects, bounded TTL cache, and pure utilities."""
+"""Shared HTTP client with secure HTTPS-only redirects, bounded TTL cache, and streaming downloads."""
 
 from __future__ import annotations
 
@@ -6,53 +6,20 @@ import asyncio
 import contextlib
 import json
 import math
+import threading
 import time
-import unicodedata
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
-from datetime import datetime
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 
 import httpx
 
-from .config import BUSONE_CLIENT_HEADER, BUSONE_USE_HEADER, ROME_TZ, Config
+from ._utils import ROME_TZ, UpstreamError, fold_text, haversine_km, rome_now
+from .config import BUSONE_CLIENT_HEADER, BUSONE_USE_HEADER, Config
 
 MAX_REDIRECTS = 5
-_EARTH_RADIUS_KM = 6371.0088
 _STREAM_BUFFER_BYTES = 256 * 1024
-
-
-class UpstreamError(Exception):
-    """Structured error raised when an upstream transit data source fails or is disabled."""
-
-    def __init__(
-        self,
-        source: str,
-        message: str,
-        *,
-        status_code: int | None = None,
-        hint: str | None = None,
-    ) -> None:
-        self.source = source
-        self.message = message
-        self.status_code = status_code
-        self.hint = hint
-        detail = f"[{source}] {message}"
-        if status_code is not None:
-            detail = f"[{source}] (HTTP {status_code}) {message}"
-        super().__init__(detail)
-
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "error": self.message,
-            "source": self.source,
-        }
-        if self.status_code is not None:
-            payload["status_code"] = self.status_code
-        if self.hint is not None:
-            payload["hint"] = self.hint
-        return payload
 
 
 class TTLCache:
@@ -101,30 +68,6 @@ class TTLCache:
 
     def __len__(self) -> int:
         return len(self._store)
-
-
-def rome_now() -> datetime:
-    """Return the current timezone-aware datetime in Europe/Rome."""
-    return datetime.now(ROME_TZ)
-
-
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Calculate the great-circle distance in kilometers between two WGS84 coordinates."""
-    phi1 = math.radians(lat1)
-    phi2 = math.radians(lat2)
-    d_phi = math.radians(lat2 - lat1)
-    d_lambda = math.radians(lon2 - lon1)
-    a = math.sin(d_phi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
-    a = min(1.0, max(0.0, a))
-    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-    return _EARTH_RADIUS_KM * c
-
-
-def fold_text(s: str) -> str:
-    """Accent-fold, lowercase, and collapse whitespace for Italian stop/station matching."""
-    decomposed = unicodedata.normalize("NFKD", s)
-    without_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return " ".join(without_marks.casefold().split())
 
 
 def _validate_https_url(url: httpx.URL, *, source: str, is_redirect: bool = False) -> None:
@@ -250,22 +193,117 @@ def _decode_json_bytes(
         ) from exc
 
 
-def _open_dest_file(dest_path: Path, opened: list[BinaryIO]) -> BinaryIO:
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = dest_path.open("wb")
-    opened.append(fh)
-    return fh
-
-
-def _close_and_maybe_unlink(fh: BinaryIO | None, dest_path: Path, *, unlink: bool) -> None:
+def _resolve_redirect(
+    *,
+    request: httpx.Request,
+    location: str,
+    status_code: int,
+    source: str,
+    original_url: str,
+    redirects_followed: int,
+    current_method: str,
+    current_json: Any,
+    current_headers: dict[str, str],
+) -> tuple[str, httpx.URL, Any, dict[str, str]]:
+    stripped_location = location.strip()
+    if not stripped_location:
+        raise UpstreamError(
+            source=source,
+            message=f"Empty redirect Location header from {request.url}.",
+            status_code=status_code,
+        )
+    if redirects_followed > MAX_REDIRECTS:
+        raise UpstreamError(
+            source=source,
+            message=f"Exceeded maximum redirects ({MAX_REDIRECTS}) requesting {original_url}.",
+            status_code=status_code,
+        )
     try:
-        if fh is not None:
-            with contextlib.suppress(OSError):
+        next_url = request.url.join(stripped_location)
+    except httpx.InvalidURL as exc:
+        raise UpstreamError(
+            source=source,
+            message=f"Invalid redirect Location {location!r} from {request.url}: {exc}",
+            status_code=status_code,
+        ) from exc
+    _validate_https_url(next_url, source=source, is_redirect=True)
+
+    next_headers = current_headers
+    if (next_url.host, next_url.port) != (request.url.host, request.url.port):
+        next_headers = _strip_headers_for_cross_origin_redirect(next_headers)
+
+    next_method = current_method
+    next_json = current_json
+    if status_code == 303 or (status_code in (301, 302) and next_method == "POST"):
+        next_method = "GET"
+        next_json = None
+        next_headers = _strip_body_headers(next_headers)
+
+    return next_method, next_url, next_json, next_headers
+
+
+class _StreamFileHandle:
+    """Thread-safe, cancellation-aware file handle for ``HttpClient.stream_to_file``."""
+
+    def __init__(self, dest_path: Path) -> None:
+        self.dest_path = dest_path
+        self._lock = threading.Lock()
+        self._cancelled = threading.Event()
+        self._fh: BinaryIO | None = None
+        self._opened = False
+        self._closed = False
+
+    def _open_raw(self) -> BinaryIO:
+        self.dest_path.parent.mkdir(parents=True, exist_ok=True)
+        return self.dest_path.open("wb")
+
+    def mark_cancelled(self) -> None:
+        self._cancelled.set()
+
+    def open(self) -> None:
+        with self._lock:
+            if self._cancelled.is_set() or self._closed:
+                return
+            fh = self._open_raw()
+            self._opened = True
+            if self._cancelled.is_set():
+                with contextlib.suppress(OSError, ValueError):
+                    fh.close()
+                with contextlib.suppress(OSError):
+                    self.dest_path.unlink(missing_ok=True)
+                self._closed = True
+                return
+            self._fh = fh
+
+    def write(self, data: bytes) -> None:
+        with self._lock:
+            if self._cancelled.is_set() or self._closed or self._fh is None:
+                return
+            self._fh.write(data)
+
+    def finish_close(self) -> None:
+        with self._lock:
+            fh = self._fh
+            self._fh = None
+            self._closed = True
+            if fh is not None:
                 fh.close()
-    finally:
-        if unlink:
-            with contextlib.suppress(OSError):
-                dest_path.unlink(missing_ok=True)
+
+    def abort_cleanup(self, *, unlink: bool = True) -> None:
+        self._cancelled.set()
+        with self._lock:
+            fh = self._fh
+            self._fh = None
+            self._closed = True
+            opened = self._opened
+            try:
+                if fh is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        fh.close()
+            finally:
+                if unlink and opened:
+                    with contextlib.suppress(OSError):
+                        self.dest_path.unlink(missing_ok=True)
 
 
 class HttpClient:
@@ -317,6 +355,60 @@ class HttpClient:
             "X-BusOne-Use": BUSONE_USE_HEADER,
         }
 
+    def _build_request(
+        self,
+        method: str,
+        url: httpx.URL,
+        *,
+        source: str,
+        params: Any,
+        json_body: Any,
+        headers: dict[str, str],
+        timeout: httpx.Timeout | float,
+    ) -> httpx.Request:
+        try:
+            return self._client.build_request(
+                method,
+                url,
+                params=params,
+                json=json_body,
+                headers=headers,
+                timeout=timeout,
+            )
+        except (httpx.InvalidURL, httpx.HTTPError, UnicodeEncodeError) as exc:
+            raise UpstreamError(
+                source=source,
+                message=f"Failed to build HTTP request for {url}: {exc}",
+            ) from exc
+
+    async def _send_once(
+        self,
+        request: httpx.Request,
+        *,
+        source: str,
+        stream: bool,
+        timeout_env_var: str,
+    ) -> httpx.Response:
+        try:
+            return await self._client.send(
+                request,
+                stream=stream,
+                follow_redirects=False,
+            )
+        except UpstreamError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise UpstreamError(
+                source=source,
+                message=f"Request to {request.url} timed out: {exc}",
+                hint=f"Retry or increase {timeout_env_var}.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                source=source,
+                message=f"HTTP transport error for {request.url}: {exc}",
+            ) from exc
+
     async def _send_with_redirects(
         self,
         method: str,
@@ -346,40 +438,21 @@ class HttpClient:
 
         redirects_followed = 0
         while True:
-            try:
-                request = self._client.build_request(
-                    current_method,
-                    current_url,
-                    params=current_params,
-                    json=current_json,
-                    headers=current_headers,
-                    timeout=effective_timeout,
-                )
-            except httpx.InvalidURL as exc:
-                raise UpstreamError(
-                    source=source,
-                    message=f"Invalid request URL {current_url}: {exc}",
-                ) from exc
-
-            try:
-                response = await self._client.send(
-                    request,
-                    stream=stream,
-                    follow_redirects=False,
-                )
-            except UpstreamError:
-                raise
-            except httpx.TimeoutException as exc:
-                raise UpstreamError(
-                    source=source,
-                    message=f"Request to {request.url} timed out: {exc}",
-                    hint=f"Retry or increase {timeout_env_var}.",
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise UpstreamError(
-                    source=source,
-                    message=f"HTTP transport error for {request.url}: {exc}",
-                ) from exc
+            request = self._build_request(
+                current_method,
+                current_url,
+                source=source,
+                params=current_params,
+                json_body=current_json,
+                headers=current_headers,
+                timeout=effective_timeout,
+            )
+            response = await self._send_once(
+                request,
+                source=source,
+                stream=stream,
+                timeout_env_var=timeout_env_var,
+            )
 
             if not (response.is_redirect and "location" in response.headers):
                 try:
@@ -394,41 +467,18 @@ class HttpClient:
             status_code = response.status_code
             await response.aclose()
 
-            stripped_location = location.strip()
-            if not stripped_location:
-                raise UpstreamError(
-                    source=source,
-                    message=f"Empty redirect Location header from {request.url}.",
-                    status_code=status_code,
-                )
-
             redirects_followed += 1
-            if redirects_followed > MAX_REDIRECTS:
-                raise UpstreamError(
-                    source=source,
-                    message=f"Exceeded maximum redirects ({MAX_REDIRECTS}) requesting {url}.",
-                    status_code=status_code,
-                )
-
-            try:
-                next_url = request.url.join(stripped_location)
-            except httpx.InvalidURL as exc:
-                raise UpstreamError(
-                    source=source,
-                    message=f"Invalid redirect Location {location!r} from {request.url}: {exc}",
-                    status_code=status_code,
-                ) from exc
-            _validate_https_url(next_url, source=source, is_redirect=True)
-
-            if (next_url.host, next_url.port) != (request.url.host, request.url.port):
-                current_headers = _strip_headers_for_cross_origin_redirect(current_headers)
-
-            if status_code == 303 or (status_code in (301, 302) and current_method == "POST"):
-                current_method = "GET"
-                current_json = None
-                current_headers = _strip_body_headers(current_headers)
-
-            current_url = next_url
+            current_method, current_url, current_json, current_headers = _resolve_redirect(
+                request=request,
+                location=location,
+                status_code=status_code,
+                source=source,
+                original_url=url,
+                redirects_followed=redirects_followed,
+                current_method=current_method,
+                current_json=current_json,
+                current_headers=current_headers,
+            )
             current_params = None
 
     async def _read_bounded_bytes(
@@ -476,8 +526,9 @@ class HttpClient:
         headers: Mapping[str, str] | None = None,
         cache_ttl: float | None = None,
         max_bytes: int = 10_000_000,
+        validator: Callable[[Any], None] | None = None,
     ) -> Any:
-        """Perform an HTTPS GET request and decode bounded JSON, with optional TTL caching."""
+        """Perform an HTTPS GET request and decode bounded JSON, with optional validated TTL caching."""
         _validate_max_bytes(max_bytes)
         cache_key: str | None = None
         if _is_valid_cache_ttl(cache_ttl):
@@ -498,6 +549,8 @@ class HttpClient:
 
         raw = await self._read_bounded_bytes(response, source=source, max_bytes=max_bytes)
         data = _decode_json_bytes(raw, source=source, url=str(response.url), status_code=response.status_code)
+        if validator is not None:
+            validator(data)
 
         if cache_key is not None and cache_ttl is not None and data is not None:
             self.cache.set(cache_key, raw, cache_ttl)
@@ -540,8 +593,9 @@ class HttpClient:
         headers: Mapping[str, str] | None = None,
         cache_ttl: float | None = None,
         max_bytes: int = 10_000_000,
+        validator: Callable[[str], None] | None = None,
     ) -> str:
-        """Perform an HTTPS GET request and decode bounded text, with optional TTL caching."""
+        """Perform an HTTPS GET request and decode bounded text, with optional validated TTL caching."""
         _validate_max_bytes(max_bytes)
         cache_key: str | None = None
         if _is_valid_cache_ttl(cache_ttl):
@@ -568,6 +622,8 @@ class HttpClient:
             text = raw.decode(encoding, errors="replace")
         except LookupError:
             text = raw.decode("utf-8-sig", errors="replace")
+        if validator is not None:
+            validator(text)
 
         if cache_key is not None and cache_ttl is not None:
             self.cache.set(cache_key, text, cache_ttl)
@@ -615,12 +671,13 @@ class HttpClient:
 
         bytes_written = 0
         completed = False
-        opened: list[BinaryIO] = []
-        fh: BinaryIO | None = None
+        open_started = False
+        handle = _StreamFileHandle(dest_path)
         buf = bytearray()
         try:
             _check_content_length(response, max_bytes, source)
-            fh = await asyncio.to_thread(_open_dest_file, dest_path, opened)
+            open_started = True
+            await asyncio.to_thread(handle.open)
             async for chunk in response.aiter_bytes():
                 bytes_written += len(chunk)
                 if bytes_written > max_bytes:
@@ -633,13 +690,12 @@ class HttpClient:
                 if len(buf) >= _STREAM_BUFFER_BYTES:
                     payload = bytes(buf)
                     buf.clear()
-                    await asyncio.to_thread(fh.write, payload)
+                    await asyncio.to_thread(handle.write, payload)
             if buf:
                 payload = bytes(buf)
                 buf.clear()
-                await asyncio.to_thread(fh.write, payload)
-            await asyncio.to_thread(fh.close)
-            fh = None
+                await asyncio.to_thread(handle.write, payload)
+            await asyncio.to_thread(handle.finish_close)
             completed = True
         except UpstreamError:
             raise
@@ -656,15 +712,9 @@ class HttpClient:
             ) from exc
         finally:
             try:
-                active_fh = fh if fh is not None else (opened[0] if (opened and not completed) else None)
-                wrote_file = bool(opened)
-                if active_fh is not None or (wrote_file and not completed):
-                    await asyncio.to_thread(
-                        _close_and_maybe_unlink,
-                        active_fh,
-                        dest_path,
-                        unlink=wrote_file and not completed,
-                    )
+                if open_started and not completed:
+                    handle.mark_cancelled()
+                    await asyncio.to_thread(handle.abort_cleanup, unlink=True)
             finally:
                 await response.aclose()
 
@@ -679,6 +729,7 @@ class HttpClient:
 
 __all__ = [
     "MAX_REDIRECTS",
+    "ROME_TZ",
     "HttpClient",
     "TTLCache",
     "UpstreamError",
