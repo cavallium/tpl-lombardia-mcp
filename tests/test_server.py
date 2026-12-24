@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import zipfile
@@ -17,7 +18,15 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from tpl_lombardia_mcp.config import ROME_TZ, Config
+import tpl_lombardia_mcp.server as server_mod
+from tpl_lombardia_mcp.config import (
+    BUSONE_RT_FEEDS,
+    GTFS_FEEDS,
+    OPERATOR_COVERAGE,
+    ROME_TZ,
+    Config,
+    get_operator_coverage,
+)
 from tpl_lombardia_mcp.http_client import HttpClient
 from tpl_lombardia_mcp.server import _parse_rome_datetime, create_server
 
@@ -46,14 +55,14 @@ def _make_sample_gtfs_zip() -> bytes:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
             "agency.txt",
-            "agency_id,agency_name,agency_url,agency_timezone\n"
-            "ATM,ATM Milano,https://www.atm.it,Europe/Rome\n",
+            "agency_id,agency_name,agency_url,agency_timezone\nATM,ATM Milano,https://www.atm.it,Europe/Rome\n",
         )
         zf.writestr(
             "stops.txt",
             "stop_id,stop_code,stop_name,stop_lat,stop_lon,location_type,parent_station\n"
             "ST_DUOMO,DUO,Duomo M1 M3,45.4642,9.1900,1,\n"
-            "ST_DUOMO_1,DUO1,Duomo M1 dir. Rho,45.4643,9.1901,0,ST_DUOMO\n",
+            "ST_DUOMO_1,DUO1,Duomo M1 dir. Rho,45.4643,9.1901,0,ST_DUOMO\n"
+            "ST_SESTO,SES,Sesto FS,45.5410,9.2380,0,\n",
         )
         zf.writestr(
             "routes.txt",
@@ -68,12 +77,16 @@ def _make_sample_gtfs_zip() -> bytes:
         zf.writestr(
             "trips.txt",
             "route_id,service_id,trip_id,trip_headsign,direction_id\n"
-            "R_M1,SVC_ALL,T_M1_1,Rho Fieramilano,0\n",
+            "R_M1,SVC_ALL,T_M1_1,Rho Fieramilano,0\n"
+            "R_M1,SVC_ALL,T_M1_TERM,Duomo (Capolinea),1\n",
         )
         zf.writestr(
             "stop_times.txt",
             "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
-            "T_M1_1,08:15:00,08:15:00,ST_DUOMO_1,1\n",
+            "T_M1_1,08:15:00,08:15:00,ST_DUOMO_1,1\n"
+            "T_M1_1,08:30:00,08:30:00,ST_SESTO,2\n"
+            "T_M1_TERM,08:05:00,08:05:00,ST_SESTO,1\n"
+            "T_M1_TERM,08:25:00,08:25:00,ST_DUOMO_1,2\n",
         )
     return buf.getvalue()
 
@@ -431,7 +444,7 @@ def _build_mock_handler(recorded_urls: list[str] | None = None, *, fail_trenord:
             )
 
         # Static GTFS ZIP
-        if url.endswith("gtfs.zip") or url.endswith("google_transit.zip") or "3z4k-mxz9" in url:
+        if url.endswith(("gtfs.zip", "google_transit.zip")) or "3z4k-mxz9" in url:
             return httpx.Response(
                 200,
                 content=SAMPLE_GTFS_ZIP,
@@ -473,10 +486,8 @@ async def _open_session(
                 yield session, http
         finally:
             server_task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await server_task
-            except asyncio.CancelledError:
-                pass
             await async_client.aclose()
 
 
@@ -491,7 +502,7 @@ async def _call_json(session: ClientSession, name: str, arguments: dict[str, Any
 
 
 @pytest.mark.asyncio
-async def test_list_tools_exact_15(tmp_path: Path) -> None:
+async def test_list_tools_exact_15_and_rich_schemas(tmp_path: Path) -> None:
     cfg = Config(cache_dir=tmp_path / "cache")
     server = create_server(cfg)
 
@@ -503,7 +514,45 @@ async def test_list_tools_exact_15(tmp_path: Path) -> None:
     async with _open_session(tmp_path) as (session, _http):
         listed = await session.list_tools()
         assert len(listed.tools) == 15
-        assert {t.name for t in listed.tools} == EXPECTED_TOOL_NAMES
+        by_name = {t.name: t for t in listed.tools}
+        assert set(by_name) == EXPECTED_TOOL_NAMES
+
+        for name, tool in by_name.items():
+            assert tool.description and tool.description.strip(), f"Tool {name} missing description"
+            schema = tool.input_schema
+            assert isinstance(schema, dict)
+            props = schema.get("properties")
+            assert isinstance(props, dict) and props, f"Tool {name} missing input_schema properties"
+            for param_name, prop in props.items():
+                assert prop.get("description"), f"Tool {name}.{param_name} missing parameter description"
+
+        # Verify enum constraints on fixed-vocabulary fields
+        assert set(by_name["search_lombardia_stops"].input_schema["properties"]["kind"]["enum"]) == {
+            "stops",
+            "lines",
+            "localities",
+            "nearby",
+        }
+        assert set(by_name["get_station_board"].input_schema["properties"]["board_type"]["enum"]) == {
+            "departures",
+            "arrivals",
+        }
+        assert set(by_name["get_bus_realtime"].input_schema["properties"]["operator"]["enum"]) == set(
+            BUSONE_RT_FEEDS.keys()
+        )
+        assert set(by_name["get_bus_realtime"].input_schema["properties"]["data_type"]["enum"]) == {
+            "both",
+            "trip_updates",
+            "vehicle_positions",
+        }
+        assert set(by_name["get_lombardia_alerts"].input_schema["properties"]["lang"]["enum"]) == {"it", "en"}
+        assert set(by_name["gtfs_search"].input_schema["properties"]["feed_id"]["enum"]) == set(GTFS_FEEDS.keys())
+        assert set(by_name["gtfs_search"].input_schema["properties"]["kind"]["enum"]) == {"stops", "routes"}
+        assert set(by_name["gtfs_stop_ephemeris"].input_schema["properties"]["feed_id"]["enum"]) == set(
+            GTFS_FEEDS.keys()
+        )
+        assert "include_arrivals" in by_name["gtfs_stop_ephemeris"].input_schema["properties"]
+        assert "busone_rt_feeds" in (by_name["list_coverage"].description or "")
 
 
 @pytest.mark.asyncio
@@ -512,6 +561,10 @@ async def test_all_15_tools_end_to_end(tmp_path: Path) -> None:
         # 1. list_coverage
         cov = await _call_json(session, "list_coverage", {"include_cache_status": True})
         assert cov["busone_enabled"] is True
+        assert "X-BusOne-Use: personal" in cov["busone_note"]
+        assert "TPL_LOMBARDIA_ENABLE_BUSONE=0" in cov["busone_note"]
+        assert "arriva" in cov["busone_note"]
+        assert "italo" in cov["busone_note"]
         assert len(cov["gtfs_feeds"]) == 10
         assert len(cov["busone_rt_feeds"]) == 5
         assert len(cov["operator_coverage"]) >= 15
@@ -587,10 +640,21 @@ async def test_all_15_tools_end_to_end(tmp_path: Path) -> None:
         assert bus_rt["total_matched"]["trip_updates"] == 1
         assert bus_rt["total_matched"]["vehicle_positions"] == 1
 
-        # 11. get_apam_realtime
-        apam = await _call_json(session, "get_apam_realtime", {"stop": "Mantova"})
+        # 11. get_apam_realtime (updated response shape: wait_duration, countdown_str, estimated_arrival_time, lon)
+        apam = await _call_json(
+            session,
+            "get_apam_realtime",
+            {"stop": "Mantova", "date": "2026-12-24", "time": "14:00"},
+        )
         assert apam["source"] == "apam"
-        assert apam["incoming_trips"][0]["route"] == "4C"
+        assert apam["stop"]["lat"] == pytest.approx(45.158)
+        assert apam["stop"]["lon"] == pytest.approx(10.783)
+        assert "lng" not in apam["stop"]
+        first_trip = apam["incoming_trips"][0]
+        assert first_trip["route"] == "4C"
+        assert first_trip["wait_duration"] == "00:05:00"
+        assert first_trip["countdown_str"] == "5 min"
+        assert first_trip["estimated_arrival_time"] == "14:05"
 
         # 12. get_bikemi_stations
         bikemi = await _call_json(session, "get_bikemi_stations", {"query": "Duomo"})
@@ -609,7 +673,7 @@ async def test_all_15_tools_end_to_end(tmp_path: Path) -> None:
         assert gtfs_s["feed_id"] == "atm"
         assert gtfs_s["count"] >= 1
 
-        # 15. gtfs_stop_ephemeris
+        # 15. gtfs_stop_ephemeris (default excludes terminus arrival; include_arrivals=True includes it)
         eph = await _call_json(
             session,
             "gtfs_stop_ephemeris",
@@ -626,11 +690,35 @@ async def test_all_15_tools_end_to_end(tmp_path: Path) -> None:
         assert eph["departures"][0]["route_short_name"] == "M1"
         assert eph["departures"][0]["departure_time"] == "08:15:00"
 
+        eph_with_arrivals = await _call_json(
+            session,
+            "gtfs_stop_ephemeris",
+            {
+                "feed_id": "atm",
+                "stop": "ST_DUOMO",
+                "date": "2026-12-24",
+                "start_time": "08:00",
+                "end_time": "09:00",
+                "include_arrivals": True,
+            },
+        )
+        assert eph_with_arrivals["count"] == 2
+        assert [d["departure_time"] for d in eph_with_arrivals["departures"]] == ["08:15:00", "08:25:00"]
+
 
 @pytest.mark.asyncio
-async def test_errors_return_structured_json(tmp_path: Path) -> None:
+async def test_errors_return_uniform_structured_json_and_schema_validation(tmp_path: Path) -> None:
     # BusOne disabled + HTTP 500 on Trenord
     async with _open_session(tmp_path, enable_busone=False, fail_trenord=True) as (session, _http):
+        # Verify disabled busone_note text
+        cov = await _call_json(session, "list_coverage", {"include_cache_status": False})
+        assert cov["busone_enabled"] is False
+        assert "TPL_LOMBARDIA_ENABLE_BUSONE=0" in cov["busone_note"]
+        assert "X-BusOne-Use: personal" in cov["busone_note"]
+        assert "arriva" in cov["busone_note"]
+        assert "italo" in cov["busone_note"]
+
+        # UpstreamError cases: uniform {"error": {"error": ..., "source": ...}}
         busone_err = await _call_json(session, "get_bus_realtime", {"operator": "brescia"})
         assert "error" in busone_err
         assert busone_err["error"]["source"] == "busone"
@@ -639,42 +727,60 @@ async def test_errors_return_structured_json(tmp_path: Path) -> None:
         gtfs_busone_err = await _call_json(session, "gtfs_search", {"feed_id": "brescia", "query": "Stazione"})
         assert "error" in gtfs_busone_err
         assert gtfs_busone_err["error"]["source"] == "busone"
-
-        invalid_op = await _call_json(session, "get_bus_realtime", {"operator": "nonexistent_bus"})
-        assert "error" in invalid_op
-        assert invalid_op["error"]["source"] == "busone"
+        assert isinstance(gtfs_busone_err["error"]["error"], str) and gtfs_busone_err["error"]["error"]
 
         http_500 = await _call_json(session, "get_trenord_direttrici", {})
         assert "error" in http_500
         assert http_500["error"]["source"] == "trenord"
         assert http_500["error"]["status_code"] == 500
+        assert isinstance(http_500["error"]["error"], str) and http_500["error"]["error"]
 
-        bad_board_type = await _call_json(
-            session,
-            "get_station_board",
-            {"station": "S01700", "board_type": "sideways"},
-        )
-        assert "error" in bad_board_type
-        assert bad_board_type["error"]["source"] == "input"
-
+        # ValueError cases: uniform {"error": {"error": ..., "source": "input"}}
         bad_date = await _call_json(
             session,
             "get_station_board",
             {"station": "S01700", "date": "24-12-2026"},
         )
-        assert "error" in bad_date
         assert bad_date["error"]["source"] == "input"
+        assert "Invalid date" in bad_date["error"]["error"]
+        assert "message" not in bad_date["error"]
 
         bad_apam_date = await _call_json(
             session,
             "get_apam_realtime",
             {"stop": "Mantova", "date": "24-12-2026"},
         )
-        assert "error" in bad_apam_date
         assert bad_apam_date["error"]["source"] == "input"
+        assert "Invalid date" in bad_apam_date["error"]["error"]
+
+        bad_modes = await _call_json(
+            session,
+            "plan_lombardia_trip",
+            {"origin": "Milano Duomo", "destination": "Bergamo", "modes": ["spaceship"]},
+        )
+        assert bad_modes["error"]["source"] == "input"
+        assert "Unknown transport mode" in bad_modes["error"]["error"]
+
+        bad_sources = await _call_json(
+            session,
+            "get_lombardia_alerts",
+            {"sources": ["unknown_source"]},
+        )
+        assert bad_sources["error"]["source"] == "input"
+        assert isinstance(bad_sources["error"]["error"], str) and bad_sources["error"]["error"]
+
+        # Literal enum constraints enforced at MCP tool schema validation boundary
+        invalid_op_res = await session.call_tool("get_bus_realtime", {"operator": "nonexistent_bus"})
+        assert invalid_op_res.is_error is True
+
+        invalid_board_res = await session.call_tool(
+            "get_station_board",
+            {"station": "S01700", "board_type": "sideways"},
+        )
+        assert invalid_board_res.is_error is True
 
 
-def test_parse_rome_datetime_cet_and_cest() -> None:
+def test_parse_rome_datetime_cet_cest_partial_and_invalid() -> None:
     assert _parse_rome_datetime(None, None) is None
     assert _parse_rome_datetime("  ", "") is None
 
@@ -687,6 +793,16 @@ def test_parse_rome_datetime_cet_and_cest() -> None:
     assert summer is not None
     assert summer.tzinfo == ROME_TZ
     assert summer.isoformat() == "2026-07-15T09:30:45+02:00"
+
+    date_only = _parse_rome_datetime("2026-12-24", None)
+    assert date_only is not None
+    assert date_only.tzinfo == ROME_TZ
+    assert (date_only.year, date_only.month, date_only.day) == (2026, 12, 24)
+
+    time_only = _parse_rome_datetime(None, "07:45:30")
+    assert time_only is not None
+    assert time_only.tzinfo == ROME_TZ
+    assert (time_only.hour, time_only.minute, time_only.second) == (7, 45, 30)
 
     with pytest.raises(ValueError, match="Invalid date"):
         _parse_rome_datetime("not-a-date", "10:00")
@@ -741,10 +857,93 @@ async def test_injected_http_client_not_closed_by_lifespan(tmp_path: Path) -> No
                 assert res["busone_enabled"] is True
         finally:
             server_task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await server_task
-            except asyncio.CancelledError:
-                pass
 
     assert not async_client.is_closed
     await async_client.aclose()
+
+
+def test_create_server_rejects_mismatched_config_and_http_client(tmp_path: Path) -> None:
+    cfg_a = Config(cache_dir=tmp_path / "cache_a", enable_busone=True)
+    cfg_b = Config(cache_dir=tmp_path / "cache_b", enable_busone=False)
+    http = HttpClient(cfg_a)
+
+    with pytest.raises(ValueError, match=r"does not match http_client\.config"):
+        create_server(cfg_b, http_client=http)
+
+    # Matching config or omitted config succeeds
+    assert create_server(cfg_a, http_client=http) is not None
+    assert create_server(http_client=http) is not None
+
+
+@pytest.mark.asyncio
+async def test_owned_http_client_closes_on_lifespan_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[HttpClient] = []
+    real_http_client = HttpClient
+
+    def tracking_http_client(cfg: Config) -> HttpClient:
+        instance = real_http_client(cfg)
+        created.append(instance)
+        return instance
+
+    monkeypatch.setattr(server_mod, "HttpClient", tracking_http_client)
+    cfg = Config(cache_dir=tmp_path / "cache")
+    server = create_server(cfg)
+
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        c_read, c_write = client_streams
+        s_read, s_write = server_streams
+        server_task = asyncio.create_task(
+            server._lowlevel_server.run(
+                s_read,
+                s_write,
+                server._lowlevel_server.create_initialization_options(),
+            )
+        )
+        try:
+            async with ClientSession(c_read, c_write) as session:
+                await session.initialize()
+                assert len(created) == 1
+                assert created[0]._client is not None
+                assert not created[0]._client.is_closed
+                res = await _call_json(session, "list_coverage", {"include_cache_status": False})
+                assert res["busone_enabled"] is True
+        finally:
+            server_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await server_task
+
+    assert len(created) == 1
+    assert created[0]._client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_list_coverage_returns_copy_without_mutating_operator_coverage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_first = dict(OPERATOR_COVERAGE[0])
+    captured: list[list[dict[str, Any]]] = []
+    real_get_operator_coverage = get_operator_coverage
+
+    def spying_get_operator_coverage() -> list[dict[str, Any]]:
+        copied = real_get_operator_coverage()
+        captured.append(copied)
+        return copied
+
+    monkeypatch.setattr(server_mod, "get_operator_coverage", spying_get_operator_coverage)
+
+    async with _open_session(tmp_path) as (session, _http):
+        cov = await _call_json(session, "list_coverage", {"include_cache_status": False})
+        assert len(captured) == 1
+        assert captured[0] is not OPERATOR_COVERAGE
+        assert captured[0][0] is not OPERATOR_COVERAGE[0]
+
+        captured[0][0]["operator"] = "MUTATED_IN_MEMORY"
+        cov["operator_coverage"][0]["operator"] = "MUTATED_JSON"
+
+    assert OPERATOR_COVERAGE[0] == original_first

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
@@ -10,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 
@@ -18,6 +19,7 @@ from .config import BUSONE_CLIENT_HEADER, BUSONE_USE_HEADER, ROME_TZ, Config
 
 MAX_REDIRECTS = 5
 _EARTH_RADIUS_KM = 6371.0088
+_STREAM_BUFFER_BYTES = 256 * 1024
 
 
 class UpstreamError(Exception):
@@ -72,7 +74,7 @@ class TTLCache:
         return value
 
     def set(self, key: str, value: Any, ttl_seconds: float) -> None:
-        if ttl_seconds <= 0:
+        if isinstance(ttl_seconds, bool) or not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
             self._store.pop(key, None)
             return
         now = time.monotonic()
@@ -109,11 +111,9 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     phi2 = math.radians(lat2)
     d_phi = math.radians(lat2 - lat1)
     d_lambda = math.radians(lon2 - lon1)
-    a = (
-        math.sin(d_phi / 2.0) ** 2
-        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
-    )
-    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    a = math.sin(d_phi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    a = min(1.0, max(0.0, a))
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
     return _EARTH_RADIUS_KM * c
 
 
@@ -134,6 +134,12 @@ def _validate_https_url(url: httpx.URL, *, source: str, is_redirect: bool = Fals
         )
 
 
+def _encode_cache_param_value(val: Any) -> Any:
+    if isinstance(val, (list, tuple)):
+        return [type(val).__name__, [_encode_cache_param_value(item) for item in val]]
+    return [type(val).__name__, str(val)]
+
+
 def _normalize_cache_key(
     prefix: str,
     url: str,
@@ -141,13 +147,17 @@ def _normalize_cache_key(
     headers: Mapping[str, str] | None,
 ) -> str:
     if params is None:
-        norm_params: list[tuple[str, str]] = []
+        norm_params: list[tuple[str, Any]] = []
     elif isinstance(params, Mapping):
-        norm_params = sorted((str(k), str(v)) for k, v in params.items())
+        norm_params = sorted((str(k), _encode_cache_param_value(v)) for k, v in params.items())
     else:
-        norm_params = [(str(k), str(v)) for k, v in params]
+        norm_params = [(str(k), _encode_cache_param_value(v)) for k, v in params]
     norm_headers = sorted((k.lower(), v) for k, v in (headers or {}).items())
-    return json.dumps([prefix, url, norm_params, norm_headers], separators=(",", ":"))
+    return json.dumps([prefix, url, norm_params, norm_headers], separators=(",", ":"), sort_keys=True)
+
+
+def _is_valid_cache_ttl(cache_ttl: float | None) -> bool:
+    return cache_ttl is not None and not isinstance(cache_ttl, bool) and math.isfinite(cache_ttl) and cache_ttl > 0
 
 
 def _merge_headers(default_ua: str, headers: Mapping[str, str] | None) -> dict[str, str]:
@@ -164,7 +174,14 @@ def _merge_headers(default_ua: str, headers: Mapping[str, str] | None) -> dict[s
 
 
 def _strip_headers_for_cross_origin_redirect(headers: dict[str, str]) -> dict[str, str]:
-    blocked = {"authorization", "cookie", "proxy-authorization"}
+    blocked = {
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-busone-client",
+        "x-busone-use",
+        "x-requested-with",
+    }
     return {k: v for k, v in headers.items() if k.lower() not in blocked}
 
 
@@ -189,6 +206,24 @@ def _check_content_length(response: httpx.Response, max_bytes: int, source: str)
         )
 
 
+def _open_dest_file(dest_path: Path) -> BinaryIO:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    return dest_path.open("wb")
+
+
+def _write_chunk(fh: BinaryIO, data: bytes) -> None:
+    fh.write(data)
+
+
+def _close_and_maybe_unlink(fh: BinaryIO | None, dest_path: Path, *, unlink: bool) -> None:
+    try:
+        if fh is not None:
+            fh.close()
+    finally:
+        if unlink:
+            dest_path.unlink(missing_ok=True)
+
+
 class HttpClient:
     """Lifespan-managed async HTTP client with HTTPS redirect enforcement and bounded TTL caching."""
 
@@ -205,16 +240,10 @@ class HttpClient:
         if client is None:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(config.http_timeout),
-                follow_redirects=True,
-                max_redirects=MAX_REDIRECTS,
                 headers={"User-Agent": config.user_agent},
-                event_hooks={"request": [self._enforce_https_event_hook]},
             )
         else:
             self._client = client
-
-    async def _enforce_https_event_hook(self, request: httpx.Request) -> None:
-        _validate_https_url(request.url, source="http", is_redirect=False)
 
     async def __aenter__(self) -> HttpClient:
         return self
@@ -253,27 +282,41 @@ class HttpClient:
         params: Mapping[str, Any] | Sequence[tuple[str, Any]] | None = None,
         json_body: Any = None,
         headers: Mapping[str, str] | None = None,
-        timeout: httpx.Timeout | float | None = None,
+        request_timeout: httpx.Timeout | float | None = None,
+        timeout_env_var: str = "TPL_LOMBARDIA_HTTP_TIMEOUT",
         stream: bool = False,
     ) -> httpx.Response:
         current_method = method.upper()
-        current_url = httpx.URL(url)
+        try:
+            current_url = httpx.URL(url)
+        except httpx.InvalidURL as exc:
+            raise UpstreamError(
+                source=source,
+                message=f"Invalid URL {url!r}: {exc}",
+            ) from exc
         _validate_https_url(current_url, source=source, is_redirect=False)
         current_params: Any = params
         current_json: Any = json_body
         current_headers = _merge_headers(self.config.user_agent, headers)
-        effective_timeout = timeout if timeout is not None else httpx.Timeout(self.config.http_timeout)
+        effective_timeout = request_timeout if request_timeout is not None else httpx.Timeout(self.config.http_timeout)
 
         redirects_followed = 0
         while True:
-            request = self._client.build_request(
-                current_method,
-                current_url,
-                params=current_params,
-                json=current_json,
-                headers=current_headers,
-                timeout=effective_timeout,
-            )
+            try:
+                request = self._client.build_request(
+                    current_method,
+                    current_url,
+                    params=current_params,
+                    json=current_json,
+                    headers=current_headers,
+                    timeout=effective_timeout,
+                )
+            except httpx.InvalidURL as exc:
+                raise UpstreamError(
+                    source=source,
+                    message=f"Invalid request URL {current_url}: {exc}",
+                ) from exc
+
             try:
                 response = await self._client.send(
                     request,
@@ -285,17 +328,22 @@ class HttpClient:
             except httpx.TimeoutException as exc:
                 raise UpstreamError(
                     source=source,
-                    message=f"Request to {current_url} timed out: {exc}",
-                    hint="Retry or increase TPL_LOMBARDIA_HTTP_TIMEOUT.",
+                    message=f"Request to {request.url} timed out: {exc}",
+                    hint=f"Retry or increase {timeout_env_var}.",
                 ) from exc
             except httpx.HTTPError as exc:
                 raise UpstreamError(
                     source=source,
-                    message=f"HTTP transport error for {current_url}: {exc}",
+                    message=f"HTTP transport error for {request.url}: {exc}",
                 ) from exc
 
             if not (response.is_redirect and "location" in response.headers):
-                _validate_https_url(response.url, source=source, is_redirect=redirects_followed > 0)
+                try:
+                    _validate_https_url(response.url, source=source, is_redirect=redirects_followed > 0)
+                except Exception:
+                    if stream:
+                        await response.aclose()
+                    raise
                 return response
 
             location = response.headers["location"]
@@ -310,10 +358,17 @@ class HttpClient:
                     status_code=status_code,
                 )
 
-            next_url = current_url.join(location)
+            try:
+                next_url = request.url.join(location.strip())
+            except httpx.InvalidURL as exc:
+                raise UpstreamError(
+                    source=source,
+                    message=f"Invalid redirect Location {location!r} from {request.url}: {exc}",
+                    status_code=status_code,
+                ) from exc
             _validate_https_url(next_url, source=source, is_redirect=True)
 
-            if (next_url.host, next_url.port) != (current_url.host, current_url.port):
+            if (next_url.host, next_url.port) != (request.url.host, request.url.port):
                 current_headers = _strip_headers_for_cross_origin_redirect(current_headers)
 
             if status_code == 303 or (status_code in (301, 302) and current_method == "POST"):
@@ -379,7 +434,7 @@ class HttpClient:
     ) -> Any:
         """Perform an HTTPS GET request and decode bounded JSON, with optional TTL caching."""
         cache_key: str | None = None
-        if cache_ttl is not None and cache_ttl > 0:
+        if _is_valid_cache_ttl(cache_ttl):
             cache_key = _normalize_cache_key("get_json", url, params, headers)
             cached = self.cache.get(cache_key)
             if cached is not None:
@@ -459,7 +514,7 @@ class HttpClient:
     ) -> str:
         """Perform an HTTPS GET request and decode bounded text, with optional TTL caching."""
         cache_key: str | None = None
-        if cache_ttl is not None and cache_ttl > 0:
+        if _is_valid_cache_ttl(cache_ttl):
             cache_key = _normalize_cache_key("get_text", url, params, headers)
             cached = self.cache.get(cache_key)
             if cached is not None:
@@ -478,11 +533,13 @@ class HttpClient:
             self._raise_for_status(response, source=source, url=url)
 
         encoding = response.charset_encoding or "utf-8"
+        if encoding.lower().replace("_", "-") in ("utf-8", "utf8"):
+            encoding = "utf-8-sig"
         raw = await self._read_bounded_bytes(response, source=source, max_bytes=max_bytes)
         try:
             text = raw.decode(encoding, errors="replace")
         except LookupError:
-            text = raw.decode("utf-8", errors="replace")
+            text = raw.decode("utf-8-sig", errors="replace")
 
         if cache_key is not None and cache_ttl is not None:
             self.cache.set(cache_key, text, cache_ttl)
@@ -498,7 +555,7 @@ class HttpClient:
         max_bytes: int = 150_000_000,
     ) -> dict[str, Any]:
         """Stream an HTTPS resource to disk with size bounds and HTTP 304 support."""
-        timeout = httpx.Timeout(
+        download_timeout = httpx.Timeout(
             self.config.gtfs_download_timeout,
             connect=self.config.http_timeout,
         )
@@ -507,7 +564,8 @@ class HttpClient:
             url,
             source=source,
             headers=headers,
-            timeout=timeout,
+            request_timeout=download_timeout,
+            timeout_env_var="TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT",
             stream=True,
         )
         final_url = str(response.url)
@@ -530,44 +588,57 @@ class HttpClient:
 
         bytes_written = 0
         wrote_file = False
+        completed = False
+        fh: BinaryIO | None = None
+        buf = bytearray()
         try:
             _check_content_length(response, max_bytes, source)
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            with dest_path.open("wb") as fh:
-                wrote_file = True
-                async for chunk in response.aiter_bytes():
-                    bytes_written += len(chunk)
-                    if bytes_written > max_bytes:
-                        raise UpstreamError(
-                            source=source,
-                            message=(
-                                f"Download from {final_url} exceeded maximum allowed size "
-                                f"({max_bytes} bytes)."
-                            ),
-                            status_code=response.status_code,
-                        )
-                    fh.write(chunk)
+            fh = await asyncio.to_thread(_open_dest_file, dest_path)
+            wrote_file = True
+            async for chunk in response.aiter_bytes():
+                bytes_written += len(chunk)
+                if bytes_written > max_bytes:
+                    raise UpstreamError(
+                        source=source,
+                        message=(f"Download from {final_url} exceeded maximum allowed size ({max_bytes} bytes)."),
+                        status_code=response.status_code,
+                    )
+                buf.extend(chunk)
+                if len(buf) >= _STREAM_BUFFER_BYTES:
+                    payload = bytes(buf)
+                    buf.clear()
+                    await asyncio.to_thread(_write_chunk, fh, payload)
+            if buf:
+                payload = bytes(buf)
+                buf.clear()
+                await asyncio.to_thread(_write_chunk, fh, payload)
+            await asyncio.to_thread(fh.close)
+            fh = None
+            completed = True
         except UpstreamError:
-            if wrote_file and dest_path.exists():
-                dest_path.unlink(missing_ok=True)
             raise
         except httpx.TimeoutException as exc:
-            if wrote_file and dest_path.exists():
-                dest_path.unlink(missing_ok=True)
             raise UpstreamError(
                 source=source,
                 message=f"Timed out streaming download from {final_url}: {exc}",
-                hint="Retry the download later.",
+                hint="Retry or increase TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT.",
             ) from exc
         except httpx.HTTPError as exc:
-            if wrote_file and dest_path.exists():
-                dest_path.unlink(missing_ok=True)
             raise UpstreamError(
                 source=source,
                 message=f"HTTP error streaming download from {final_url}: {exc}",
             ) from exc
         finally:
-            await response.aclose()
+            try:
+                if fh is not None or (wrote_file and not completed):
+                    await asyncio.to_thread(
+                        _close_and_maybe_unlink,
+                        fh,
+                        dest_path,
+                        unlink=wrote_file and not completed,
+                    )
+            finally:
+                await response.aclose()
 
         return {
             "status_code": response.status_code,
@@ -579,8 +650,8 @@ class HttpClient:
 
 
 __all__ = [
-    "HttpClient",
     "MAX_REDIRECTS",
+    "HttpClient",
     "TTLCache",
     "UpstreamError",
     "fold_text",

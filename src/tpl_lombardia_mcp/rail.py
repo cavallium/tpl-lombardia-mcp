@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import re
 from datetime import datetime
-from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote
 
+from ._utils import clamp_limit, clean_str, parse_rome_datetime, strip_html, to_float, to_int
 from .config import ROME_TZ
 from .http_client import HttpClient, UpstreamError, fold_text, rome_now
 
@@ -23,6 +22,7 @@ _ENGLISH_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "
 
 _STATION_CODE_RE = re.compile(r"^S\d{4,6}$", re.IGNORECASE)
 _MERGED_STATIONS_CACHE_KEY = "rail:lombardia_merged_stations"
+_TRENORD_DIRETTRICI_CACHE_KEY = "rail:trenord_direttrici"
 _MERGED_STATIONS_TTL = 21600.0  # 6 hours
 _DEGRADED_STATIONS_TTL = 300.0  # 5 minutes if ViaggiaTreno or Trenord degraded
 _VIAGGIATRENO_403_HINT = (
@@ -45,52 +45,17 @@ def _with_viaggiatreno_403_hint(exc: UpstreamError) -> UpstreamError:
     return exc
 
 
-class _TextHTMLStripper(HTMLParser):
-    """Minimal safe HTML-to-text stripper that skips <script> and <style> content."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
-        self._parts: list[str] = []
-        self._skip_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        lowered = tag.lower()
-        if lowered in ("script", "style"):
-            self._skip_depth += 1
-        elif self._skip_depth == 0 and lowered in ("br", "p", "div", "li", "tr"):
-            self._parts.append(" ")
-
-    def handle_endtag(self, tag: str) -> None:
-        lowered = tag.lower()
-        if lowered in ("script", "style") and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif self._skip_depth == 0 and lowered in ("p", "div", "li", "tr"):
-            self._parts.append(" ")
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0:
-            self._parts.append(data)
-
-    def handle_entityref(self, name: str) -> None:
-        if self._skip_depth == 0:
-            self._parts.append(html.unescape(f"&{name};"))
-
-    def handle_charref(self, name: str) -> None:
-        if self._skip_depth == 0:
-            self._parts.append(html.unescape(f"&#{name};"))
-
-    def get_text(self) -> str:
-        raw = html.unescape("".join(self._parts))
-        return " ".join(raw.split())
+def _localize_rome(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=ROME_TZ) if dt.tzinfo is None else dt.astimezone(ROME_TZ)
 
 
-def _strip_html(raw: str) -> str:
-    if not raw:
-        return ""
-    parser = _TextHTMLStripper()
-    parser.feed(raw)
-    parser.close()
-    return parser.get_text()
+def _format_utc_offset(localized: datetime, *, colon: bool = False) -> str:
+    offset = localized.utcoffset()
+    total_minutes = int(offset.total_seconds() // 60) if offset is not None else 0
+    sign = "+" if total_minutes >= 0 else "-"
+    off_hours, off_mins = divmod(abs(total_minutes), 60)
+    sep = ":" if colon else ""
+    return f"{sign}{off_hours:02d}{sep}{off_mins:02d}"
 
 
 def format_viaggiatreno_date(dt: datetime) -> str:
@@ -99,14 +64,8 @@ def format_viaggiatreno_date(dt: datetime) -> str:
     Uses hardcoded English weekday/month tuples and DST-aware Europe/Rome UTC offset
     (+0100 in CET, +0200 in CEST) so it never breaks under non-English OS locales.
     """
-    localized = dt.replace(tzinfo=ROME_TZ) if dt.tzinfo is None else dt.astimezone(ROME_TZ)
-    offset = localized.utcoffset()
-    total_minutes = int(offset.total_seconds() // 60) if offset is not None else 0
-    sign = "+" if total_minutes >= 0 else "-"
-    abs_minutes = abs(total_minutes)
-    off_hours, off_mins = divmod(abs_minutes, 60)
-    offset_str = f"{sign}{off_hours:02d}{off_mins:02d}"
-
+    localized = _localize_rome(dt)
+    offset_str = _format_utc_offset(localized, colon=False)
     weekday = _ENGLISH_WEEKDAYS[localized.weekday()]
     month = _ENGLISH_MONTHS[localized.month]
     formatted = (
@@ -116,93 +75,48 @@ def format_viaggiatreno_date(dt: datetime) -> str:
     return quote(formatted, safe="")
 
 
-def _to_float(value: Any) -> float | None:
-    if value is None or value == "":
+def _coord_val(value: Any, *, low: float, high: float) -> float | None:
+    parsed = to_float(value)
+    if parsed is None or parsed == 0.0 or not (low <= parsed <= high):
         return None
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed != 0.0 else None
+    return parsed
 
 
 def _epoch_ms_to_hhmm(ms: Any) -> str | None:
-    if ms is None or ms == "":
+    parsed = to_float(ms)
+    if parsed is None or parsed <= 0:
         return None
+    ts = parsed / 1000.0
     try:
-        ts = int(ms) / 1000.0
-    except (TypeError, ValueError):
+        return datetime.fromtimestamp(ts, tz=ROME_TZ).strftime("%H:%M")
+    except (OverflowError, OSError, ValueError):
         return None
-    if ts <= 0:
-        return None
-    return datetime.fromtimestamp(ts, tz=ROME_TZ).strftime("%H:%M")
-
-
-def _clean_str(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value).strip()
 
 
 def _extract_category(item: dict[str, Any]) -> str:
-    return _clean_str(item.get("categoria")) or _clean_str(item.get("categoriaDescrizione"))
+    return clean_str(item.get("categoria")) or clean_str(item.get("categoriaDescrizione")) or ""
 
 
 def _build_status_note(provvedimento: Any, subtitle: Any) -> str | None:
     notes: list[str] = []
-    if provvedimento in (1, 3):
+    prov = to_int(provvedimento)
+    if prov in (1, 3):
         notes.append("Cancelled")
-    elif provvedimento == 2:
+    elif prov == 2:
         notes.append("Partially cancelled")
-    sub = _clean_str(subtitle)
+    sub = clean_str(subtitle)
     if sub:
         notes.append(sub)
     return " - ".join(notes) if notes else None
 
 
-def _parse_date_time_rome(date_str: str | None, time_str: str | None) -> datetime:
-    now = rome_now()
-    if date_str is not None and date_str.strip():
-        raw_date = date_str.strip()
-        parsed_date = None
-        for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
-            try:
-                parsed_date = datetime.strptime(raw_date, fmt).date()
-                break
-            except ValueError:
-                continue
-        if parsed_date is None:
-            raise ValueError(f"Invalid date {date_str!r}; expected YYYY-MM-DD or DD/MM/YYYY.")
-    else:
-        parsed_date = now.date()
-
-    if time_str is not None and time_str.strip():
-        raw_time = time_str.strip()
-        parsed_time = None
-        for fmt in ("%H:%M", "%H:%M:%S"):
-            try:
-                parsed_time = datetime.strptime(raw_time, fmt).time()
-                break
-            except ValueError:
-                continue
-        if parsed_time is None:
-            raise ValueError(f"Invalid time {time_str!r}; expected HH:MM or HH:MM:SS.")
-    else:
-        parsed_time = now.time().replace(second=0, microsecond=0)
-
-    return datetime.combine(parsed_date, parsed_time, tzinfo=ROME_TZ)
-
-
 def _format_lefrecce_iso(dt: datetime) -> str:
-    localized = dt.replace(tzinfo=ROME_TZ) if dt.tzinfo is None else dt.astimezone(ROME_TZ)
-    offset = localized.utcoffset()
-    total_minutes = int(offset.total_seconds() // 60) if offset is not None else 0
-    sign = "+" if total_minutes >= 0 else "-"
-    off_hours, off_mins = divmod(abs(total_minutes), 60)
+    localized = _localize_rome(dt)
+    offset_str = _format_utc_offset(localized, colon=True)
     return (
         f"{localized.year:04d}-{localized.month:02d}-{localized.day:02d}"
         f"T{localized.hour:02d}:{localized.minute:02d}:{localized.second:02d}.000"
-        f"{sign}{off_hours:02d}:{off_mins:02d}"
+        f"{offset_str}"
     )
 
 
@@ -243,10 +157,7 @@ class RailClient:
         self._http = http
 
     def _trenord_headers(self) -> dict[str, str]:
-        return {
-            "Accept": "application/json,*/*",
-            "User-Agent": self._http.config.user_agent,
-        }
+        return {"Accept": "application/json,*/*"}
 
     async def _get_lombardia_registry(self) -> tuple[list[dict[str, Any]], str, str | None]:
         cached = self._http.cache.get(_MERGED_STATIONS_CACHE_KEY)
@@ -256,13 +167,13 @@ class RailClient:
         vt_task = self._http.get_json(
             f"{VIAGGIATRENO_BASE}/elencoStazioni/1",
             source="viaggiatreno",
-            cache_ttl=_MERGED_STATIONS_TTL,
+            cache_ttl=None,
         )
         tn_task = self._http.get_json(
             TRENORD_STATIONS_URL,
             source="trenord",
             headers=self._trenord_headers(),
-            cache_ttl=_MERGED_STATIONS_TTL,
+            cache_ttl=None,
         )
         vt_res, tn_res = await asyncio.gather(vt_task, tn_task, return_exceptions=True)
         for res in (vt_res, tn_res):
@@ -320,9 +231,7 @@ class RailClient:
                     "showing Trenord stations registry only."
                 )
             elif isinstance(vt_res, Exception):
-                warning = (
-                    "ViaggiaTreno stations endpoint unavailable; showing Trenord stations registry only."
-                )
+                warning = "ViaggiaTreno stations endpoint unavailable; showing Trenord stations registry only."
             else:
                 warning = (
                     "ViaggiaTreno stations endpoint returned an unexpected format; "
@@ -336,19 +245,24 @@ class RailClient:
             if not isinstance(item, dict):
                 continue
             localita = item.get("localita") if isinstance(item.get("localita"), dict) else {}
-            code = _clean_str(item.get("codiceStazione") or localita.get("id")).upper()
+            code = (clean_str(item.get("codiceStazione")) or clean_str(localita.get("id")) or "").upper()
             if not code:
                 continue
-            name = _clean_str(
-                localita.get("nomeLungo") or localita.get("nomeBreve") or localita.get("label") or code
+            name = (
+                clean_str(localita.get("nomeLungo"))
+                or clean_str(localita.get("nomeBreve"))
+                or clean_str(localita.get("label"))
+                or code
             )
-            short_name = _clean_str(localita.get("nomeBreve")) or None
+            short_name = clean_str(localita.get("nomeBreve"))
+            vt_lat = _coord_val(item.get("lat"), low=-90.0, high=90.0)
+            vt_lon = _coord_val(item.get("lon"), low=-180.0, high=180.0)
             merged_by_code[code] = {
                 "station_id": code,
                 "name": name,
                 "short_name": short_name,
-                "lat": _to_float(item.get("lat")),
-                "lon": _to_float(item.get("lon")),
+                "lat": vt_lat if vt_lat is not None and vt_lon is not None else None,
+                "lon": vt_lon if vt_lat is not None and vt_lon is not None else None,
                 "municipality": None,
                 "province": None,
                 "region": "Lombardia",
@@ -360,8 +274,8 @@ class RailClient:
         for item in trenord_list or []:
             if not isinstance(item, dict):
                 continue
-            code = _clean_str(item.get("CodiceMIR")).upper()
-            name = _clean_str(item.get("NomeGeoStazioni") or item.get("Comune"))
+            code = (clean_str(item.get("CodiceMIR")) or "").upper()
+            name = clean_str(item.get("NomeGeoStazioni")) or clean_str(item.get("Comune")) or ""
             if not name and not code:
                 continue
 
@@ -369,23 +283,23 @@ class RailClient:
             loc = item.get("Location")
             if isinstance(loc, dict) and isinstance(loc.get("coordinates"), list) and len(loc["coordinates"]) >= 2:
                 coords = loc["coordinates"]
-            tn_lon = _to_float(coords[0]) if coords else None
-            tn_lat = _to_float(coords[1]) if coords else None
-            direttrici = [
-                str(d).strip()
-                for d in (item.get("Direttrici") or [])
-                if str(d).strip()
-            ]
-            tariff_zone = _clean_str(item.get("tariff_zone")) or None
-            municipality = _clean_str(item.get("Comune")) or None
-            province = _clean_str(item.get("Prov")) or None
-            region = _clean_str(item.get("Regione")) or None
+            tn_lon = _coord_val(coords[0], low=-180.0, high=180.0) if coords else None
+            tn_lat = _coord_val(coords[1], low=-90.0, high=90.0) if coords else None
+            direttrici_raw = item.get("Direttrici")
+            direttrici = (
+                [d_clean for d in direttrici_raw if (d_clean := clean_str(d))]
+                if isinstance(direttrici_raw, list)
+                else []
+            )
+            tariff_zone = clean_str(item.get("tariff_zone"))
+            municipality = clean_str(item.get("Comune"))
+            province = clean_str(item.get("Prov"))
+            region = clean_str(item.get("Regione"))
 
             if code and code in merged_by_code:
                 entry = merged_by_code[code]
-                if tn_lat is not None:
+                if tn_lat is not None and tn_lon is not None:
                     entry["lat"] = tn_lat
-                if tn_lon is not None:
                     entry["lon"] = tn_lon
                 if municipality:
                     entry["municipality"] = municipality
@@ -404,8 +318,8 @@ class RailClient:
                     "station_id": code or None,
                     "name": name or code,
                     "short_name": None,
-                    "lat": tn_lat,
-                    "lon": tn_lon,
+                    "lat": tn_lat if tn_lat is not None and tn_lon is not None else None,
+                    "lon": tn_lon if tn_lat is not None and tn_lon is not None else None,
                     "municipality": municipality,
                     "province": province,
                     "region": region,
@@ -427,7 +341,7 @@ class RailClient:
     async def search_stations(self, query: str, *, limit: int = 15) -> dict[str, Any]:
         """Search Lombardia (and fallback national) rail stations with accent-folded matching."""
         cleaned = query.strip()
-        capped_limit = max(1, min(limit, 100))
+        capped_limit = clamp_limit(limit, default=15, max_limit=100)
         if not cleaned:
             return {
                 "query": query,
@@ -436,8 +350,16 @@ class RailClient:
                 "stations": [],
             }
 
-        stations, registry_source, warning = await self._get_lombardia_registry()
         q_fold = fold_text(cleaned)
+        if not q_fold:
+            return {
+                "query": cleaned,
+                "source": "viaggiatreno+trenord",
+                "count": 0,
+                "stations": [],
+            }
+
+        stations, registry_source, warning = await self._get_lombardia_registry()
         q_upper = cleaned.upper()
 
         scored: list[tuple[int, int, int, str, dict[str, Any]]] = []
@@ -472,35 +394,47 @@ class RailClient:
         source = registry_source
 
         if not matches:
-            fallback_url = f"{VIAGGIATRENO_BASE}/cercaStazione/{quote(cleaned, safe='')}"
-            try:
-                fallback_data = await self._http.get_json(
-                    fallback_url,
-                    source="viaggiatreno",
-                    cache_ttl=3600.0,
-                )
-            except UpstreamError as exc:
-                if registry_source == "trenord":
-                    fallback_data = None
-                else:
-                    raise _with_viaggiatreno_403_hint(exc) from exc
+            fallback_cache_key = f"rail:cerca_stazione:{quote(cleaned, safe='')}"
+            fallback_data = self._http.cache.get(fallback_cache_key)
+            from_cache = fallback_data is not None
+            if not from_cache:
+                fallback_url = f"{VIAGGIATRENO_BASE}/cercaStazione/{quote(cleaned, safe='')}"
+                try:
+                    fallback_data = await self._http.get_json(
+                        fallback_url,
+                        source="viaggiatreno",
+                        cache_ttl=None,
+                    )
+                except UpstreamError as exc:
+                    if registry_source == "trenord":
+                        fallback_data = None
+                    else:
+                        raise _with_viaggiatreno_403_hint(exc) from exc
             if isinstance(fallback_data, list):
-                for raw in fallback_data[:capped_limit]:
+                parsed_fallback: list[dict[str, Any]] = []
+                for raw in fallback_data:
                     if not isinstance(raw, dict):
                         continue
-                    sid = _clean_str(raw.get("id")).upper() or None
-                    sname = _clean_str(raw.get("nomeLungo") or raw.get("label") or raw.get("nomeBreve"))
+                    sid = (clean_str(raw.get("id")) or "").upper() or None
+                    sname = (
+                        clean_str(raw.get("nomeLungo"))
+                        or clean_str(raw.get("label"))
+                        or clean_str(raw.get("nomeBreve"))
+                    )
                     if not sname and not sid:
                         continue
-                    matches.append(
+                    parsed_fallback.append(
                         {
                             "station_id": sid,
                             "name": sname or sid,
-                            "short_name": _clean_str(raw.get("nomeBreve")) or None,
+                            "short_name": clean_str(raw.get("nomeBreve")),
                             "sources": ["viaggiatreno"],
                         }
                     )
-                if matches:
+                if parsed_fallback:
+                    if not from_cache:
+                        self._http.cache.set(fallback_cache_key, fallback_data, 3600.0)
+                    matches = parsed_fallback[:capped_limit]
                     source = "viaggiatreno"
 
         response: dict[str, Any] = {
@@ -554,7 +488,7 @@ class RailClient:
         if not cleaned_station:
             raise ValueError("station must not be empty.")
 
-        capped_limit = max(1, min(limit, 100))
+        capped_limit = clamp_limit(limit, default=20, max_limit=100)
         candidate_stations: list[dict[str, Any]] = []
 
         if _STATION_CODE_RE.match(cleaned_station):
@@ -577,8 +511,7 @@ class RailClient:
             top_fold = fold_text(station_name)
             is_exact = top_fold == q_fold
             has_prefix_sibling = any(
-                fold_text(str(c.get("name") or "")).startswith(top_fold)
-                for c in coded_candidates[1:]
+                fold_text(str(c.get("name") or "")).startswith(top_fold) for c in coded_candidates[1:]
             )
             if len(coded_candidates) > 1 and (not is_exact or has_prefix_sibling):
                 candidate_stations = [
@@ -591,17 +524,13 @@ class RailClient:
                 ]
 
         effective_dt = dt if dt is not None else rome_now()
-        localized_dt = (
-            effective_dt.replace(tzinfo=ROME_TZ)
-            if effective_dt.tzinfo is None
-            else effective_dt.astimezone(ROME_TZ)
-        )
+        localized_dt = _localize_rome(effective_dt)
         encoded_dt = format_viaggiatreno_date(localized_dt)
         endpoint = "partenze" if kind == "departures" else "arrivi"
 
         try:
             raw_board = await self._http.get_json(
-                f"{VIAGGIATRENO_BASE}/{endpoint}/{station_id}/{encoded_dt}",
+                f"{VIAGGIATRENO_BASE}/{endpoint}/{quote(station_id, safe='')}/{encoded_dt}",
                 source="viaggiatreno",
                 cache_ttl=20.0,
             )
@@ -617,28 +546,24 @@ class RailClient:
         for item in raw_board[:capped_limit]:
             if not isinstance(item, dict):
                 continue
-            provvedimento = item.get("provvedimento")
+            provvedimento = to_int(item.get("provvedimento"))
             if kind == "departures":
-                scheduled = _clean_str(item.get("compOrarioPartenza")) or _epoch_ms_to_hhmm(
-                    item.get("orarioPartenza")
-                )
-                planned_plat = _clean_str(item.get("binarioProgrammatoPartenzaDescrizione")) or None
-                actual_plat = _clean_str(item.get("binarioEffettivoPartenzaDescrizione")) or None
-                peer_key, peer_val = "destination", _clean_str(item.get("destinazione"))
+                scheduled = clean_str(item.get("compOrarioPartenza")) or _epoch_ms_to_hhmm(item.get("orarioPartenza"))
+                planned_plat = clean_str(item.get("binarioProgrammatoPartenzaDescrizione"))
+                actual_plat = clean_str(item.get("binarioEffettivoPartenzaDescrizione"))
+                peer_key, peer_val = "destination", clean_str(item.get("destinazione")) or ""
             else:
-                scheduled = _clean_str(item.get("compOrarioArrivo")) or _epoch_ms_to_hhmm(
-                    item.get("orarioArrivo")
-                )
-                planned_plat = _clean_str(item.get("binarioProgrammatoArrivoDescrizione")) or None
-                actual_plat = _clean_str(item.get("binarioEffettivoArrivoDescrizione")) or None
-                peer_key, peer_val = "origin", _clean_str(item.get("origine"))
+                scheduled = clean_str(item.get("compOrarioArrivo")) or _epoch_ms_to_hhmm(item.get("orarioArrivo"))
+                planned_plat = clean_str(item.get("binarioProgrammatoArrivoDescrizione"))
+                actual_plat = clean_str(item.get("binarioEffettivoArrivoDescrizione"))
+                peer_key, peer_val = "origin", clean_str(item.get("origine")) or ""
 
             trains.append(
                 {
-                    "train_number": _clean_str(item.get("numeroTreno")),
+                    "train_number": clean_str(item.get("numeroTreno")) or "",
                     "category": _extract_category(item),
                     peer_key: peer_val,
-                    "origin_id": _clean_str(item.get("codOrigine")) or None,
+                    "origin_id": clean_str(item.get("codOrigine")),
                     "scheduled_time": scheduled,
                     "delay_minutes": item.get("ritardo"),
                     "planned_platform": planned_plat,
@@ -694,10 +619,7 @@ class RailClient:
                         close_matches.append(entry)
                     if len(close_matches) >= 5:
                         break
-                hint = (
-                    "No exact match; close prefix matches on ViaggiaTreno: "
-                    f"{', '.join(close_matches)}."
-                )
+                hint = f"No exact match; close prefix matches on ViaggiaTreno: {', '.join(close_matches)}."
             else:
                 hint = "Check the train number; ViaggiaTreno tracks trains running today."
             raise UpstreamError(
@@ -715,20 +637,33 @@ class RailClient:
                 raise UpstreamError(
                     source="viaggiatreno",
                     message=(
-                        f"Train '{num}' has no run originating from '{target_orig}'. "
-                        f"Available origins: {available}."
+                        f"Train '{num}' has no run originating from '{target_orig}'. Available origins: {available}."
                     ),
                 )
             selected = matching[0]
+            if len(matching) > 1:
+                other_candidates = matching[1:]
         else:
             selected = candidates[0]
             if len(candidates) > 1:
                 other_candidates = candidates[1:]
 
+        midnight_ms = selected["midnight_ms"]
+        if midnight_ms and not (midnight_ms.isascii() and midnight_ms.isdigit()):
+            raise UpstreamError(
+                source="viaggiatreno",
+                message=(
+                    f"Invalid midnight timestamp {midnight_ms!r} returned by ViaggiaTreno autocomplete "
+                    f"for train '{num}'."
+                ),
+            )
+
         try:
             data = await self._http.get_json(
                 f"{VIAGGIATRENO_BASE}/andamentoTreno/"
-                f"{selected['origin_id']}/{selected['train_number']}/{selected['midnight_ms']}",
+                f"{quote(selected['origin_id'], safe='')}/"
+                f"{quote(selected['train_number'], safe='')}/"
+                f"{quote(midnight_ms, safe='')}",
                 source="viaggiatreno",
                 cache_ttl=20.0,
             )
@@ -740,60 +675,57 @@ class RailClient:
                 message=f"Unexpected non-object payload from andamentoTreno for train '{num}'.",
             )
 
-        last_station = _clean_str(data.get("stazioneUltimoRilevamento"))
-        if last_station in ("", "--"):
-            last_station = ""
+        last_station = clean_str(data.get("stazioneUltimoRilevamento"))
+        if last_station == "--":
+            last_station = None
 
         stops: list[dict[str, Any]] = []
-        for stop in data.get("fermate") or []:
-            if not isinstance(stop, dict):
-                continue
-            planned_plat = (
-                _clean_str(stop.get("binarioProgrammatoPartenzaDescrizione"))
-                or _clean_str(stop.get("binarioProgrammatoArrivoDescrizione"))
-                or None
-            )
-            actual_plat = (
-                _clean_str(stop.get("binarioEffettivoPartenzaDescrizione"))
-                or _clean_str(stop.get("binarioEffettivoArrivoDescrizione"))
-                or None
-            )
-            stops.append(
-                {
-                    "station": _clean_str(stop.get("stazione")),
-                    "station_id": _clean_str(stop.get("id")) or None,
-                    "stop_type": _clean_str(stop.get("tipoFermata")) or None,
-                    "scheduled_arrival": _epoch_ms_to_hhmm(stop.get("arrivo_teorico")),
-                    "actual_arrival": _epoch_ms_to_hhmm(stop.get("arrivoReale")),
-                    "arrival_delay": stop.get("ritardoArrivo"),
-                    "scheduled_departure": _epoch_ms_to_hhmm(stop.get("partenza_teorica")),
-                    "actual_departure": _epoch_ms_to_hhmm(stop.get("partenzaReale")),
-                    "departure_delay": stop.get("ritardoPartenza"),
-                    "planned_platform": planned_plat,
-                    "actual_platform": actual_plat,
-                }
-            )
+        fermate_raw = data.get("fermate")
+        if isinstance(fermate_raw, list):
+            for stop in fermate_raw:
+                if not isinstance(stop, dict):
+                    continue
+                planned_plat = clean_str(stop.get("binarioProgrammatoPartenzaDescrizione")) or clean_str(
+                    stop.get("binarioProgrammatoArrivoDescrizione")
+                )
+                actual_plat = clean_str(stop.get("binarioEffettivoPartenzaDescrizione")) or clean_str(
+                    stop.get("binarioEffettivoArrivoDescrizione")
+                )
+                stops.append(
+                    {
+                        "station": clean_str(stop.get("stazione")) or "",
+                        "station_id": clean_str(stop.get("id")),
+                        "stop_type": clean_str(stop.get("tipoFermata")),
+                        "scheduled_arrival": _epoch_ms_to_hhmm(stop.get("arrivo_teorico")),
+                        "actual_arrival": _epoch_ms_to_hhmm(stop.get("arrivoReale")),
+                        "arrival_delay": stop.get("ritardoArrivo"),
+                        "scheduled_departure": _epoch_ms_to_hhmm(stop.get("partenza_teorica")),
+                        "actual_departure": _epoch_ms_to_hhmm(stop.get("partenzaReale")),
+                        "departure_delay": stop.get("ritardoPartenza"),
+                        "planned_platform": planned_plat,
+                        "actual_platform": actual_plat,
+                    }
+                )
 
-        provvedimento = data.get("provvedimento")
+        provvedimento = to_int(data.get("provvedimento"))
         result: dict[str, Any] = {
             "source": "viaggiatreno",
-            "train_number": _clean_str(data.get("numeroTreno")) or selected["train_number"],
+            "train_number": clean_str(data.get("numeroTreno")) or selected["train_number"],
             "category": _extract_category(data),
-            "origin": _clean_str(data.get("origine")),
-            "origin_id": _clean_str(data.get("idOrigine")) or selected["origin_id"],
-            "destination": _clean_str(data.get("destinazione")),
-            "destination_id": _clean_str(data.get("idDestinazione")) or None,
-            "midnight_ms": selected["midnight_ms"],
-            "scheduled_departure": _clean_str(data.get("compOrarioPartenza"))
+            "origin": clean_str(data.get("origine")) or "",
+            "origin_id": clean_str(data.get("idOrigine")) or selected["origin_id"],
+            "destination": clean_str(data.get("destinazione")) or "",
+            "destination_id": clean_str(data.get("idDestinazione")),
+            "midnight_ms": midnight_ms,
+            "scheduled_departure": clean_str(data.get("compOrarioPartenza"))
             or _epoch_ms_to_hhmm(data.get("orarioPartenza")),
-            "scheduled_arrival": _clean_str(data.get("compOrarioArrivo"))
-            or _epoch_ms_to_hhmm(data.get("orarioArrivo")),
+            "scheduled_arrival": clean_str(data.get("compOrarioArrivo")) or _epoch_ms_to_hhmm(data.get("orarioArrivo")),
             "delay_minutes": data.get("ritardo"),
             "running": bool(data.get("circolante", False)),
             "not_departed": bool(data.get("nonPartito", False)),
             "cancelled": provvedimento in (1, 3),
             "status_note": _build_status_note(provvedimento, data.get("subTitle")),
-            "last_sighting_station": last_station or None,
+            "last_sighting_station": last_station,
             "last_sighting_time": _epoch_ms_to_hhmm(data.get("oraUltimoRilevamento")),
             "stops": stops,
         }
@@ -805,15 +737,19 @@ class RailClient:
         cleaned = query.strip()
         if not cleaned:
             raise ValueError("Station query must not be empty.")
-        if cleaned.isdigit():
+        if cleaned.isascii() and cleaned.isdigit():
             return {"id": int(cleaned), "name": cleaned}
 
-        results = await self._http.get_json(
-            f"{LEFRECCE_BASE}/locations/search",
-            source="lefrecce",
-            params={"name": cleaned, "limit": 10},
-            cache_ttl=3600.0,
-        )
+        cache_key = f"rail:lefrecce_loc:{cleaned.casefold()}"
+        results = self._http.cache.get(cache_key)
+        from_cache = results is not None
+        if not from_cache:
+            results = await self._http.get_json(
+                f"{LEFRECCE_BASE}/locations/search",
+                source="lefrecce",
+                params={"name": cleaned, "limit": 10},
+                cache_ttl=None,
+            )
         if not isinstance(results, list) or not results:
             raise UpstreamError(
                 source="lefrecce",
@@ -822,25 +758,40 @@ class RailClient:
             )
 
         q_fold = fold_text(cleaned)
-        best = None
+        best: dict[str, Any] | None = None
+        best_id: int | None = None
         for item in results:
-            if not isinstance(item, dict) or item.get("id") is None:
+            if not isinstance(item, dict):
                 continue
-            name = _clean_str(item.get("name") or item.get("displayName"))
+            item_id = to_int(item.get("id"))
+            if item_id is None:
+                continue
+            name = clean_str(item.get("name")) or clean_str(item.get("displayName")) or ""
             if fold_text(name) == q_fold:
                 best = item
+                best_id = item_id
                 break
         if best is None:
-            best = next((item for item in results if isinstance(item, dict) and item.get("id") is not None), None)
-        if best is None:
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                item_id = to_int(item.get("id"))
+                if item_id is not None:
+                    best = item
+                    best_id = item_id
+                    break
+        if best is None or best_id is None:
             raise UpstreamError(
                 source="lefrecce",
                 message=f"No valid location ID returned by LeFrecce for '{cleaned}'.",
             )
 
+        if not from_cache:
+            self._http.cache.set(cache_key, results, 3600.0)
+
         return {
-            "id": int(best["id"]),
-            "name": _clean_str(best.get("name") or best.get("displayName") or cleaned),
+            "id": best_id,
+            "name": clean_str(best.get("name")) or clean_str(best.get("displayName")) or cleaned,
         }
 
     async def plan_rail_trip(
@@ -856,11 +807,13 @@ class RailClient:
         limit: int = 5,
     ) -> dict[str, Any]:
         """Plan rail itineraries & fares using LeFrecce BFF (covers Trenitalia + Trenord)."""
-        if adults < 1:
+        if isinstance(adults, bool) or adults < 1:
             raise ValueError("adults must be >= 1.")
-        capped_limit = max(1, min(limit, 20))
-        departure_dt = _parse_date_time_rome(date, time)
+        capped_limit = clamp_limit(limit, default=5, max_limit=20)
+        departure_dt = parse_rome_datetime(date, time, now=rome_now().replace(second=0, microsecond=0))
         departure_iso = _format_lefrecce_iso(departure_dt)
+        if not origin.strip() or not destination.strip():
+            raise ValueError("Station query must not be empty.")
 
         origin_loc, dest_loc = await asyncio.gather(
             self._resolve_lefrecce_location(origin),
@@ -908,14 +861,14 @@ class RailClient:
                 train = node.get("train") if isinstance(node.get("train"), dict) else {}
                 legs.append(
                     {
-                        "origin": _clean_str(node.get("origin")),
-                        "destination": _clean_str(node.get("destination")),
+                        "origin": clean_str(node.get("origin")) or "",
+                        "destination": clean_str(node.get("destination")) or "",
                         "departure_time": node.get("departureTime"),
                         "arrival_time": node.get("arrivalTime"),
-                        "train_acronym": _clean_str(train.get("acronym")) or None,
-                        "train_number": _clean_str(train.get("name")) or None,
-                        "train_name": _clean_str(train.get("description")) or None,
-                        "denomination": _clean_str(train.get("denomination")) or None,
+                        "train_acronym": clean_str(train.get("acronym")),
+                        "train_number": clean_str(train.get("name")),
+                        "train_name": clean_str(train.get("description")),
+                        "denomination": clean_str(train.get("denomination")),
                     }
                 )
 
@@ -929,8 +882,8 @@ class RailClient:
 
             itineraries.append(
                 {
-                    "origin": _clean_str(sol.get("origin")) or origin_loc["name"],
-                    "destination": _clean_str(sol.get("destination")) or dest_loc["name"],
+                    "origin": clean_str(sol.get("origin")) or origin_loc["name"],
+                    "destination": clean_str(sol.get("destination")) or dest_loc["name"],
                     "departure_time": sol.get("departureTime"),
                     "arrival_time": sol.get("arrivalTime"),
                     "duration": sol.get("duration"),
@@ -958,40 +911,52 @@ class RailClient:
         news_limit: int = 3,
     ) -> dict[str, Any]:
         """Fetch live status, severity, and news across all Trenord direttrici (DC-R2 contract)."""
-        raw = await self._http.get_json(
-            TRENORD_DIRETTRICI_URL,
-            source="trenord",
-            headers=self._trenord_headers(),
-            cache_ttl=120.0,
-        )
+        if isinstance(news_limit, bool):
+            raise ValueError(f"news_limit must be an integer, got boolean {news_limit!r}.")
+        capped_news = max(0, min(int(news_limit), 100))
+
+        raw = self._http.cache.get(_TRENORD_DIRETTRICI_CACHE_KEY)
+        from_cache = raw is not None
+        if not from_cache:
+            raw = await self._http.get_json(
+                TRENORD_DIRETTRICI_URL,
+                source="trenord",
+                headers=self._trenord_headers(),
+                cache_ttl=None,
+            )
         if not isinstance(raw, list):
             raise UpstreamError(
                 source="trenord",
                 message="Unexpected non-list payload from Trenord direttrici endpoint.",
             )
+        if not from_cache:
+            self._http.cache.set(_TRENORD_DIRETTRICI_CACHE_KEY, raw, 120.0)
 
-        q_fold = fold_text(query) if query and query.strip() else ""
-        capped_news = max(0, news_limit)
+        has_query = bool(query and query.strip())
+        q_fold = fold_text(query) if has_query else ""
+        if has_query and not q_fold:
+            return {
+                "source": "trenord",
+                "count": 0,
+                "total_direttrici": len(raw),
+                "direttrici": [],
+            }
+
         items: list[dict[str, Any]] = []
 
         for entry in raw:
             if not isinstance(entry, dict):
                 continue
-            code = _clean_str(entry.get("code") or entry.get("nome"))
-            description = _clean_str(entry.get("descrizione") or entry.get("description"))
-            name = _clean_str(entry.get("name") or description or code)
+            code = clean_str(entry.get("code")) or clean_str(entry.get("nome")) or ""
+            description = clean_str(entry.get("descrizione")) or clean_str(entry.get("description")) or ""
+            name = clean_str(entry.get("name")) or description or code
             alert_flag = bool(entry.get("alert", False))
-            try:
-                severity_code = int(entry.get("severity_code") or 0)
-            except (TypeError, ValueError):
-                severity_code = 0
+            severity_code = to_int(entry.get("severity_code")) or 0
 
             if alerts_only and not (alert_flag or severity_code > 0):
                 continue
             if q_fold and (
-                q_fold not in fold_text(code)
-                and q_fold not in fold_text(name)
-                and q_fold not in fold_text(description)
+                q_fold not in fold_text(code) and q_fold not in fold_text(name) and q_fold not in fold_text(description)
             ):
                 continue
 
@@ -1000,9 +965,9 @@ class RailClient:
             for n in raw_news[:capped_news]:
                 if not isinstance(n, dict):
                     continue
-                title = _strip_html(_clean_str(n.get("title") or n.get("severity_description")))
-                desc = _strip_html(_clean_str(n.get("description")))
-                updated_at = _clean_str(n.get("updatedAt") or n.get("date"))
+                title = strip_html(clean_str(n.get("title")) or clean_str(n.get("severity_description")))
+                desc = strip_html(clean_str(n.get("description")))
+                updated_at = clean_str(n.get("updatedAt")) or clean_str(n.get("date")) or ""
                 news_items.append(
                     {
                         "title": title,
@@ -1032,9 +997,9 @@ class RailClient:
 
 __all__ = [
     "LEFRECCE_BASE",
-    "RailClient",
     "TRENORD_DIRETTRICI_URL",
     "TRENORD_STATIONS_URL",
     "VIAGGIATRENO_BASE",
+    "RailClient",
     "format_viaggiatreno_date",
 ]

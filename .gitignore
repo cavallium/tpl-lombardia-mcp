@@ -26,6 +26,8 @@ coverage.xml
 # Local caches & databases
 *.sqlite
 *.sqlite3
+*.sqlite.tmp
+*.sqlite*-journal
 *.db
 *.zip.tmp
 .cache/

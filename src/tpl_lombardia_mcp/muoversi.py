@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
 from typing import Any
 
-from .http_client import HttpClient, UpstreamError, fold_text, rome_now
+from ._utils import clamp_limit, clean_str, parse_rome_datetime, to_float, to_int, validate_coords
+from .http_client import HttpClient, UpstreamError, fold_text
 
 BASE_URL = "https://www.muoversi.regione.lombardia.it/planner/api"
 
@@ -36,6 +36,8 @@ TRANSPORT_CODE_TO_NAME: dict[str, str] = {
 
 DEFAULT_MODE_CODES: tuple[str, ...] = ("1", "2", "3", "4", "5", "6")
 _VALID_SEARCH_KINDS = frozenset({"stops", "lines", "localities", "nearby"})
+_INFO_CACHE_KEY = "muoversi:info"
+_MAX_DISTANCE_M = 50_000
 
 
 def normalize_modes(modes: list[str] | None) -> list[str]:
@@ -55,9 +57,7 @@ def normalize_modes(modes: list[str] | None) -> list[str]:
             code = _MODE_ALIASES[token]
         else:
             valid = ", ".join(sorted(TRANSPORT_MODES))
-            raise ValueError(
-                f"Unknown transport mode {raw!r}. Expected one of: {valid}, or codes '1'..'6'."
-            )
+            raise ValueError(f"Unknown transport mode {raw!r}. Expected one of: {valid}, or codes '1'..'6'.")
         if code not in seen:
             seen.add(code)
             normalized.append(code)
@@ -66,62 +66,42 @@ def normalize_modes(modes: list[str] | None) -> list[str]:
 
 
 def _format_muoversi_date_time(date_str: str | None, time_str: str | None) -> tuple[str, str]:
-    now = rome_now()
-    if date_str is not None and date_str.strip():
-        raw_date = date_str.strip()
-        parsed_date = None
-        for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
-            try:
-                parsed_date = datetime.strptime(raw_date, fmt).date()
-                break
-            except ValueError:
-                continue
-        if parsed_date is None:
-            raise ValueError(f"Invalid date {date_str!r}; expected DD/MM/YYYY or YYYY-MM-DD.")
-        out_date = parsed_date.strftime("%d/%m/%Y")
-    else:
-        out_date = now.strftime("%d/%m/%Y")
-
-    if time_str is not None and time_str.strip():
-        raw_time = time_str.strip()
-        parsed_time = None
-        for fmt in ("%H:%M", "%H:%M:%S"):
-            try:
-                parsed_time = datetime.strptime(raw_time, fmt).time()
-                break
-            except ValueError:
-                continue
-        if parsed_time is None:
-            raise ValueError(f"Invalid time {time_str!r}; expected HH:MM or HH:MM:SS.")
-        out_time = parsed_time.strftime("%H:%M")
-    else:
-        out_time = now.strftime("%H:%M")
-
-    return out_date, out_time
+    dt = parse_rome_datetime(date_str, time_str)
+    return dt.strftime("%d/%m/%Y"), dt.strftime("%H:%M")
 
 
-def _to_float(value: Any) -> float | None:
-    if value is None or value == "":
+def _validate_max_distance_m(max_distance_m: int) -> int:
+    parsed = to_int(max_distance_m)
+    if parsed is None:
+        raise ValueError(f"Invalid max_distance_m value: {max_distance_m!r}.")
+    return max(1, min(parsed, _MAX_DISTANCE_M))
+
+
+def _extract_valid_xy(item: dict[str, Any]) -> tuple[str, str] | None:
+    """Validate candidate Muoversi x (lon) and y (lat), rejecting non-finite, out-of-bounds, and (0, 0)."""
+    lon = to_float(item.get("x"))
+    lat = to_float(item.get("y"))
+    if lon is None or lat is None:
         return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
         return None
-
-
-def _to_int(value: Any) -> int | None:
-    if value is None or value == "":
+    if lat == 0.0 and lon == 0.0:
         return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    x_str = clean_str(item.get("x")) or str(lon)
+    y_str = clean_str(item.get("y")) or str(lat)
+    return x_str, y_str
 
 
-def _clean_str(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value).strip()
+def _normalize_leg_mode(tcode: str, tdesc: str) -> str:
+    mapped = TRANSPORT_CODE_TO_NAME.get(tcode)
+    if mapped is not None:
+        return mapped
+    if not tdesc:
+        return "walk"
+    folded = fold_text(tdesc)
+    if "piedi" in folded or folded in ("walk", "walking", "foot", "on foot"):
+        return "walk"
+    return tdesc.lower()
 
 
 class MuoversiClient:
@@ -138,7 +118,12 @@ class MuoversiClient:
             source="muoversi",
             json_body={"text": text, "maxResult": max_result},
         )
-        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+        if not isinstance(data, list):
+            raise UpstreamError(
+                source="muoversi",
+                message="Unexpected non-list payload from Muoversi /stopsArea.",
+            )
+        return [item for item in data if isinstance(item, dict)]
 
     async def _query_localities(self, text: str, max_result: int = 5) -> list[dict[str, Any]]:
         data = await self._http.post_json(
@@ -146,7 +131,12 @@ class MuoversiClient:
             source="muoversi",
             json_body={"text": text, "maxResult": max_result},
         )
-        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+        if not isinstance(data, list):
+            raise UpstreamError(
+                source="muoversi",
+                message="Unexpected non-list payload from Muoversi /localities.",
+            )
+        return [item for item in data if isinstance(item, dict)]
 
     @staticmethod
     def _pick_best_stop_with_coords(
@@ -154,27 +144,29 @@ class MuoversiClient:
         candidates: list[dict[str, Any]],
     ) -> dict[str, str] | None:
         q_fold = fold_text(query)
-        with_coords = [
-            c
-            for c in candidates
-            if _clean_str(c.get("x")) and _clean_str(c.get("y"))
-        ]
+        with_coords: list[tuple[dict[str, Any], str, str]] = []
+        for cand in candidates:
+            xy = _extract_valid_xy(cand)
+            if xy is not None:
+                with_coords.append((cand, xy[0], xy[1]))
         if not with_coords:
             return None
 
-        best = None
-        for cand in with_coords:
-            name = _clean_str(cand.get("stopArea") or cand.get("name"))
+        best_entry: tuple[dict[str, Any], str, str] | None = None
+        for entry in with_coords:
+            cand = entry[0]
+            name = clean_str(cand.get("stopArea")) or clean_str(cand.get("name")) or ""
             if fold_text(name) == q_fold:
-                best = cand
+                best_entry = entry
                 break
-        if best is None:
-            best = with_coords[0]
+        if best_entry is None:
+            best_entry = with_coords[0]
 
+        best_cand, x_str, y_str = best_entry
         return {
-            "name": _clean_str(best.get("stopArea") or best.get("name") or query),
-            "x": _clean_str(best.get("x")),
-            "y": _clean_str(best.get("y")),
+            "name": clean_str(best_cand.get("stopArea")) or clean_str(best_cand.get("name")) or query,
+            "x": x_str,
+            "y": y_str,
         }
 
     async def _resolve_location(
@@ -188,10 +180,10 @@ class MuoversiClient:
         cleaned = query.strip()
         if not cleaned:
             raise ValueError("Location query must not be empty.")
-        if (lat is None) != (lon is None):
-            raise ValueError("Both lat and lon must be provided together when specifying coordinates.")
-        if lat is not None and lon is not None:
-            return {"name": cleaned, "x": str(lon), "y": str(lat)}
+        coords = validate_coords(lat, lon, required=False)
+        if coords is not None:
+            lat_f, lon_f = coords
+            return {"name": cleaned, "x": str(lon_f), "y": str(lat_f)}
 
         stop_candidates = await self._query_stops_area(cleaned, max_result=5)
         picked = self._pick_best_stop_with_coords(cleaned, stop_candidates)
@@ -200,17 +192,20 @@ class MuoversiClient:
 
         if fallback_localities:
             localities = await self._query_localities(cleaned, max_result=5)
+            tried_folded: set[str] = {fold_text(cleaned)}
             for loc in localities:
-                loc_name = _clean_str(loc.get("locality") or loc.get("name"))
-                x_val = _clean_str(loc.get("x"))
-                y_val = _clean_str(loc.get("y"))
-                if x_val and y_val:
-                    return {"name": loc_name or cleaned, "x": x_val, "y": y_val}
-                if loc_name and fold_text(loc_name) != fold_text(cleaned):
-                    retry_candidates = await self._query_stops_area(loc_name, max_result=5)
-                    picked = self._pick_best_stop_with_coords(loc_name, retry_candidates)
-                    if picked is not None:
-                        return picked
+                loc_name = clean_str(loc.get("locality")) or clean_str(loc.get("name"))
+                xy = _extract_valid_xy(loc)
+                if xy is not None:
+                    return {"name": loc_name or cleaned, "x": xy[0], "y": xy[1]}
+                if loc_name:
+                    loc_fold = fold_text(loc_name)
+                    if loc_fold and loc_fold not in tried_folded:
+                        tried_folded.add(loc_fold)
+                        retry_candidates = await self._query_stops_area(loc_name, max_result=5)
+                        picked = self._pick_best_stop_with_coords(loc_name, retry_candidates)
+                        if picked is not None:
+                            return picked
 
         raise UpstreamError(
             source="muoversi",
@@ -235,21 +230,23 @@ class MuoversiClient:
             valid = ", ".join(sorted(_VALID_SEARCH_KINDS))
             raise ValueError(f"Invalid kind {kind!r}; expected one of: {valid}.")
 
-        capped_limit = max(1, min(limit, 100))
+        capped_limit = clamp_limit(limit, default=15, max_limit=100)
 
         if normalized_kind == "nearby":
-            if lat is None or lon is None:
-                raise ValueError("lat and lon are required when kind='nearby'.")
-            clamped_distance_m = max(1, int(max_distance_m))
+            coords = validate_coords(lat, lon, required=True)
+            assert coords is not None
+            lat_f, lon_f = coords
+            clamped_distance_m = _validate_max_distance_m(max_distance_m)
+            normalized_modes = normalize_modes(modes)
             date_str, time_str = _format_muoversi_date_time(None, None)
             payload = {
-                "stop": _clean_str(query) or "Coordinate",
-                "x": str(lon),
-                "y": str(lat),
+                "stop": clean_str(query) or "Coordinate",
+                "x": str(lon_f),
+                "y": str(lat_f),
                 "rifDate": "0",
                 "fromDate": date_str,
                 "when": time_str,
-                "options": normalize_modes(modes),
+                "options": normalized_modes,
                 "maxDistance": str(clamped_distance_m),
             }
             data = await self._http.post_json(
@@ -257,34 +254,39 @@ class MuoversiClient:
                 source="muoversi",
                 json_body=payload,
             )
-            raw_stops = data.get("stops") if isinstance(data, dict) and isinstance(data.get("stops"), list) else []
+            if not isinstance(data, dict) or not isinstance(data.get("stops"), list):
+                raise UpstreamError(
+                    source="muoversi",
+                    message="Unexpected payload format from Muoversi /searchNearby; expected object with 'stops' list.",
+                )
+            raw_stops = data["stops"]
             results: list[dict[str, Any]] = []
             for item in raw_stops[:capped_limit]:
                 if not isinstance(item, dict):
                     continue
-                tcode = _clean_str(item.get("transportClass"))
+                tcode = clean_str(item.get("transportClass")) or ""
                 results.append(
                     {
-                        "id": _clean_str(item.get("id")) or None,
-                        "name": _clean_str(item.get("name")),
+                        "id": clean_str(item.get("id")),
+                        "name": clean_str(item.get("name")) or "",
                         "lines": list(item.get("line") or []) if isinstance(item.get("line"), list) else [],
                         "transport": TRANSPORT_CODE_TO_NAME.get(tcode, tcode or None),
                         "transport_code": tcode or None,
-                        "lat": _to_float(item.get("y")),
-                        "lon": _to_float(item.get("x")),
+                        "lat": to_float(item.get("y")),
+                        "lon": to_float(item.get("x")),
                     }
                 )
             return {
                 "source": "muoversi",
                 "kind": "nearby",
-                "lat": lat,
-                "lon": lon,
+                "lat": lat_f,
+                "lon": lon_f,
                 "max_distance_m": clamped_distance_m,
                 "count": len(results),
                 "results": results,
             }
 
-        cleaned_query = _clean_str(query)
+        cleaned_query = clean_str(query)
         if not cleaned_query:
             raise ValueError(f"query is required when kind={normalized_kind!r}.")
 
@@ -293,40 +295,45 @@ class MuoversiClient:
             "lines": "lines",
             "localities": "localities",
         }
+        endpoint = endpoint_map[normalized_kind]
         raw = await self._http.post_json(
-            f"{BASE_URL}/{endpoint_map[normalized_kind]}",
+            f"{BASE_URL}/{endpoint}",
             source="muoversi",
             json_body={"text": cleaned_query, "maxResult": capped_limit},
         )
-        raw_list = raw if isinstance(raw, list) else []
+        if not isinstance(raw, list):
+            raise UpstreamError(
+                source="muoversi",
+                message=f"Unexpected non-list payload from Muoversi /{endpoint}.",
+            )
 
         results = []
-        for item in raw_list[:capped_limit]:
+        for item in raw[:capped_limit]:
             if not isinstance(item, dict):
                 continue
             if normalized_kind == "stops":
                 results.append(
                     {
-                        "code": _clean_str(item.get("code")) or None,
-                        "name": _clean_str(item.get("stopArea") or item.get("name")),
-                        "lat": _to_float(item.get("y")),
-                        "lon": _to_float(item.get("x")),
+                        "code": clean_str(item.get("code")),
+                        "name": clean_str(item.get("stopArea")) or clean_str(item.get("name")) or "",
+                        "lat": to_float(item.get("y")),
+                        "lon": to_float(item.get("x")),
                     }
                 )
             elif normalized_kind == "lines":
                 results.append(
                     {
-                        "code": _clean_str(item.get("code")) or None,
-                        "label": _clean_str(item.get("label")),
-                        "line": _clean_str(item.get("line")) or None,
+                        "code": clean_str(item.get("code")),
+                        "label": clean_str(item.get("label")) or "",
+                        "line": clean_str(item.get("line")),
                     }
                 )
             else:
                 entry: dict[str, Any] = {
-                    "name": _clean_str(item.get("locality") or item.get("name")),
+                    "name": clean_str(item.get("locality")) or clean_str(item.get("name")) or "",
                 }
-                lat_val = _to_float(item.get("y"))
-                lon_val = _to_float(item.get("x"))
+                lat_val = to_float(item.get("y"))
+                lon_val = to_float(item.get("x"))
                 if lat_val is not None and lon_val is not None:
                     entry["lat"] = lat_val
                     entry["lon"] = lon_val
@@ -353,7 +360,9 @@ class MuoversiClient:
         limit: int = 25,
     ) -> dict[str, Any]:
         """Get upcoming departures at any Lombardia stop (uses singular 'option' & 'fromDate')."""
-        capped_limit = max(1, min(limit, 100))
+        capped_limit = clamp_limit(limit, default=25, max_limit=100)
+        clamped_distance_m = _validate_max_distance_m(max_distance_m)
+        normalized_modes = normalize_modes(modes)
         date_str, time_str = _format_muoversi_date_time(date, time)
         resolved = await self._resolve_location(stop, lat, lon, fallback_localities=False)
 
@@ -364,42 +373,46 @@ class MuoversiClient:
             "rifDate": "0",
             "fromDate": date_str,
             "when": time_str,
-            "option": normalize_modes(modes),
-            "maxDistance": str(max(1, max_distance_m)),
+            "option": normalized_modes,
+            "maxDistance": str(clamped_distance_m),
         }
         raw = await self._http.post_json(
             f"{BASE_URL}/stopsTimeTables",
             source="muoversi",
             json_body=payload,
         )
-        raw_list = raw if isinstance(raw, list) else []
+        if not isinstance(raw, list):
+            raise UpstreamError(
+                source="muoversi",
+                message="Unexpected non-list payload from Muoversi /stopsTimeTables.",
+            )
 
         departures: list[dict[str, Any]] = []
-        for item in raw_list[:capped_limit]:
+        for item in raw[:capped_limit]:
             if not isinstance(item, dict):
                 continue
-            tcode = _clean_str(item.get("transport"))
+            tcode = clean_str(item.get("transport")) or ""
             principal_raw = item.get("principalStops") if isinstance(item.get("principalStops"), list) else []
             stops_raw = item.get("stops") if isinstance(item.get("stops"), list) else []
             principal_stops = [
-                {"time": _clean_str(s.get("time")), "stop": _clean_str(s.get("stop"))}
+                {"time": clean_str(s.get("time")) or "", "stop": clean_str(s.get("stop")) or ""}
                 for s in principal_raw[:5]
                 if isinstance(s, dict)
             ]
             # Live Muoversi /stopsTimeTables uses "start" for the terminus/destination name.
-            destination: str | None = _clean_str(item.get("start")) or None
+            destination: str | None = clean_str(item.get("start"))
             if destination is None and principal_raw and isinstance(principal_raw[-1], dict):
-                destination = _clean_str(principal_raw[-1].get("stop")) or None
+                destination = clean_str(principal_raw[-1].get("stop"))
             if destination is None and stops_raw and isinstance(stops_raw[-1], dict):
-                destination = _clean_str(stops_raw[-1].get("stop")) or None
+                destination = clean_str(stops_raw[-1].get("stop"))
 
             departures.append(
                 {
-                    "time": _clean_str(item.get("time")),
-                    "line": _clean_str(item.get("line")),
+                    "time": clean_str(item.get("time")) or "",
+                    "line": clean_str(item.get("line")) or "",
                     "transport": TRANSPORT_CODE_TO_NAME.get(tcode, tcode or None),
                     "destination": destination,
-                    "note": _clean_str(item.get("note")) or None,
+                    "note": clean_str(item.get("note")),
                     "principal_stops": principal_stops,
                 }
             )
@@ -407,12 +420,12 @@ class MuoversiClient:
         return {
             "source": "muoversi",
             "stop": resolved["name"],
-            "lat": _to_float(resolved["y"]),
-            "lon": _to_float(resolved["x"]),
+            "lat": to_float(resolved["y"]),
+            "lon": to_float(resolved["x"]),
             "date": date_str,
             "time": time_str,
             "count": len(departures),
-            "total_available": len(raw_list),
+            "total_available": len(raw),
             "departures": departures,
         }
 
@@ -433,8 +446,16 @@ class MuoversiClient:
         limit: int = 5,
     ) -> dict[str, Any]:
         """Plan intermodal trips across all Lombardia TPL agencies (uses 'date' & plural 'options')."""
-        capped_limit = max(1, min(limit, 20))
+        capped_limit = clamp_limit(limit, default=5, max_limit=20)
+        clamped_distance_m = _validate_max_distance_m(max_distance_m)
+        normalized_modes = normalize_modes(modes)
         date_str, time_str = _format_muoversi_date_time(date, time)
+
+        # Validate both endpoints synchronously before launching concurrent HTTP lookups.
+        if not origin.strip() or not destination.strip():
+            raise ValueError("Location query must not be empty.")
+        validate_coords(origin_lat, origin_lon, required=False)
+        validate_coords(destination_lat, destination_lon, required=False)
 
         orig, dest = await asyncio.gather(
             self._resolve_location(origin, origin_lat, origin_lon, fallback_localities=True),
@@ -451,18 +472,22 @@ class MuoversiClient:
             "rifDate": "1" if arrival_mode else "0",
             "date": date_str,
             "when": time_str,
-            "options": normalize_modes(modes),
-            "maxDistance": str(max(1, max_distance_m)),
+            "options": normalized_modes,
+            "maxDistance": str(clamped_distance_m),
         }
         raw = await self._http.post_json(
             f"{BASE_URL}/solutions",
             source="muoversi",
             json_body=payload,
         )
-        raw_list = raw if isinstance(raw, list) else []
+        if not isinstance(raw, list):
+            raise UpstreamError(
+                source="muoversi",
+                message="Unexpected non-list payload from Muoversi /solutions.",
+            )
 
         itineraries: list[dict[str, Any]] = []
-        for sol in raw_list[:capped_limit]:
+        for sol in raw[:capped_limit]:
             if not isinstance(sol, dict):
                 continue
             sections = sol.get("sections") if isinstance(sol.get("sections"), list) else []
@@ -470,35 +495,35 @@ class MuoversiClient:
             for sec in sections:
                 if not isinstance(sec, dict):
                     continue
-                tcode = _clean_str(sec.get("transport"))
-                tdesc = _clean_str(sec.get("transportDescription"))
-                mode = TRANSPORT_CODE_TO_NAME.get(tcode) or (tdesc.lower() if tdesc else "walk")
+                tcode = clean_str(sec.get("transport")) or ""
+                tdesc = clean_str(sec.get("transportDescription")) or ""
+                mode = _normalize_leg_mode(tcode, tdesc)
                 raw_stops = sec.get("stops") if isinstance(sec.get("stops"), list) else []
                 legs.append(
                     {
                         "mode": mode,
                         "transport_description": tdesc or None,
-                        "line": _clean_str(sec.get("line")) or None,
-                        "manager": _clean_str(sec.get("manager")) or None,
-                        "departure": _clean_str(sec.get("departure")),
-                        "departure_time": _clean_str(sec.get("departureTime")),
-                        "arrival": _clean_str(sec.get("arrival")),
-                        "arrival_time": _clean_str(sec.get("arrivalTime")),
-                        "duration": _clean_str(sec.get("duration")) or None,
+                        "line": clean_str(sec.get("line")),
+                        "manager": clean_str(sec.get("manager")),
+                        "departure": clean_str(sec.get("departure")) or "",
+                        "departure_time": clean_str(sec.get("departureTime")) or "",
+                        "arrival": clean_str(sec.get("arrival")) or "",
+                        "arrival_time": clean_str(sec.get("arrivalTime")) or "",
+                        "duration": clean_str(sec.get("duration")),
                         "stops_count": len(raw_stops),
-                        "note": _clean_str(sec.get("note")) or None,
+                        "note": clean_str(sec.get("note")),
                     }
                 )
 
             itineraries.append(
                 {
-                    "departure": _clean_str(sol.get("departure")),
-                    "departure_time": _clean_str(sol.get("departureTime")),
-                    "arrival": _clean_str(sol.get("arrival")),
-                    "arrival_time": _clean_str(sol.get("arrivalTime")),
-                    "duration": _clean_str(sol.get("duration")) or None,
-                    "changes": _to_int(sol.get("exchangesNumber")),
-                    "transports": _clean_str(sol.get("transports")) or None,
+                    "departure": clean_str(sol.get("departure")) or "",
+                    "departure_time": clean_str(sol.get("departureTime")) or "",
+                    "arrival": clean_str(sol.get("arrival")) or "",
+                    "arrival_time": clean_str(sol.get("arrivalTime")) or "",
+                    "duration": clean_str(sol.get("duration")),
+                    "changes": to_int(sol.get("exchangesNumber")),
+                    "transports": clean_str(sol.get("transports")),
                     "legs": legs,
                 }
             )
@@ -511,24 +536,39 @@ class MuoversiClient:
             "time": time_str,
             "mode": "arrival" if arrival_mode else "departure",
             "count": len(itineraries),
-            "total_available": len(raw_list),
+            "total_available": len(raw),
             "itineraries": itineraries,
         }
 
     async def get_notices(self, *, limit: int = 10) -> dict[str, Any]:
         """Fetch official Regione Lombardia Muoversi service notices (DC-R2 contract)."""
-        capped_limit = max(0, limit)
-        raw = await self._http.get_json(
-            f"{BASE_URL}/info",
-            source="muoversi",
-            cache_ttl=300.0,
-        )
+        capped_limit = clamp_limit(limit, default=10, max_limit=100)
+        raw = self._http.cache.get(_INFO_CACHE_KEY)
+        from_cache = raw is not None
+        if not from_cache:
+            raw = await self._http.get_json(
+                f"{BASE_URL}/info",
+                source="muoversi",
+                cache_ttl=None,
+            )
+
         if isinstance(raw, dict):
-            raw_notices = raw.get("notices") if isinstance(raw.get("notices"), list) else []
+            if "notices" in raw and raw["notices"] is not None and not isinstance(raw["notices"], list):
+                raise UpstreamError(
+                    source="muoversi",
+                    message="Unexpected 'notices' format in Muoversi /info payload; expected a list.",
+                )
+            raw_notices = raw.get("notices") or []
         elif isinstance(raw, list):
             raw_notices = raw
         else:
-            raw_notices = []
+            raise UpstreamError(
+                source="muoversi",
+                message="Unexpected payload format from Muoversi /info; expected object or list.",
+            )
+
+        if not from_cache:
+            self._http.cache.set(_INFO_CACHE_KEY, raw, 300.0)
 
         notices: list[dict[str, str]] = []
         for item in raw_notices[:capped_limit]:
@@ -536,8 +576,8 @@ class MuoversiClient:
                 continue
             notices.append(
                 {
-                    "title": _clean_str(item.get("title")),
-                    "text": _clean_str(item.get("description") or item.get("text")),
+                    "title": clean_str(item.get("title")) or "",
+                    "text": clean_str(item.get("description")) or clean_str(item.get("text")) or "",
                 }
             )
 
@@ -551,8 +591,8 @@ class MuoversiClient:
 __all__ = [
     "BASE_URL",
     "DEFAULT_MODE_CODES",
-    "MuoversiClient",
     "TRANSPORT_CODE_TO_NAME",
     "TRANSPORT_MODES",
+    "MuoversiClient",
     "normalize_modes",
 ]

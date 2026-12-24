@@ -46,13 +46,16 @@ def _parse_bool_env(name: str, default: bool) -> bool:
         return False
     if normalized in _TRUTHY_VALUES:
         return True
-    raise ValueError(
-        f"Invalid boolean value for {name}: {raw!r}. "
-        "Expected one of 1/true/yes/on or 0/false/no/off."
-    )
+    raise ValueError(f"Invalid boolean value for {name}: {raw!r}. Expected one of 1/true/yes/on or 0/false/no/off.")
 
 
-def _parse_float_env(name: str, default: float, *, allow_zero: bool = False) -> float:
+def _parse_float_env(
+    name: str,
+    default: float,
+    *,
+    allow_zero: bool = False,
+    max_value: float | None = None,
+) -> float:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
@@ -67,6 +70,8 @@ def _parse_float_env(name: str, default: float, *, allow_zero: bool = False) -> 
             raise ValueError(f"{name} must be >= 0, got {value}.")
     elif value <= 0:
         raise ValueError(f"{name} must be > 0, got {value}.")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}.")
     return value
 
 
@@ -89,9 +94,18 @@ class Config:
         return cls(
             cache_dir=cache_dir,
             enable_busone=_parse_bool_env("TPL_LOMBARDIA_ENABLE_BUSONE", True),
-            gtfs_ttl_hours=_parse_float_env("TPL_LOMBARDIA_GTFS_TTL_HOURS", 24.0, allow_zero=True),
-            http_timeout=_parse_float_env("TPL_LOMBARDIA_HTTP_TIMEOUT", 20.0),
-            gtfs_download_timeout=_parse_float_env("TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT", 120.0),
+            gtfs_ttl_hours=_parse_float_env(
+                "TPL_LOMBARDIA_GTFS_TTL_HOURS",
+                24.0,
+                allow_zero=True,
+                max_value=87600.0,
+            ),
+            http_timeout=_parse_float_env("TPL_LOMBARDIA_HTTP_TIMEOUT", 20.0, max_value=3600.0),
+            gtfs_download_timeout=_parse_float_env(
+                "TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT",
+                120.0,
+                max_value=3600.0,
+            ),
             user_agent=DEFAULT_USER_AGENT,
         )
 
@@ -192,7 +206,10 @@ GTFS_FEEDS: dict[str, GtfsFeedSpec] = {
         url="https://proxy.busone.app/arriva/gtfs.zip",
         bacino="Bergamo, Brescia, Cremona, Lecco",
         operators=("Arriva Italia", "SAB Bergamo", "SIA/SAIA Brescia", "KM Cremona", "Arriva Lecco"),
-        license="Free (commercial allowed with attribution)",
+        license=(
+            "Upstream BusOne permits commercial use with attribution; this server hardcodes "
+            "X-BusOne-Use: personal and TPL_LOMBARDIA_ENABLE_BUSONE=0 disables all BusOne feeds"
+        ),
         attribution="BusOne (https://busone.app) / Arriva Italia",
         requires_busone=True,
         commercial_allowed=True,
@@ -203,7 +220,10 @@ GTFS_FEEDS: dict[str, GtfsFeedSpec] = {
         url="https://proxy.busone.app/italo/gtfs.zip",
         bacino="Nazionale (Alta Velocità)",
         operators=("Italo NTV",),
-        license="Free (commercial allowed with attribution)",
+        license=(
+            "Upstream BusOne permits commercial use with attribution; this server hardcodes "
+            "X-BusOne-Use: personal and TPL_LOMBARDIA_ENABLE_BUSONE=0 disables all BusOne feeds"
+        ),
         attribution="BusOne (https://busone.app) / Italo NTV",
         requires_busone=True,
         commercial_allowed=True,
@@ -290,9 +310,13 @@ def _busone_rt_spec(
 BUSONE_RT_FEEDS: dict[str, BusOneRtFeedSpec] = {
     "arriva": _busone_rt_spec(
         slug="arriva",
-        name="Arriva Italia Lombardia (Bergamo SAB, Brescia SIA/SAIA, Cremona KM, Lecco)",
+        name=("Arriva Italia Lombardia (live GPS predominantly Brescia/Garda/Cremona; limited Bergamo SAB; Lecco)"),
         bacino="Bergamo, Brescia, Cremona, Lecco",
-        operator_attribution="Arriva Italia",
+        operator_attribution=(
+            "Arriva Italia (upstream BusOne permits commercial use with attribution; "
+            "this server hardcodes X-BusOne-Use: personal and TPL_LOMBARDIA_ENABLE_BUSONE=0 "
+            "disables all BusOne feeds)"
+        ),
         commercial_allowed=True,
     ),
     "brescia": _busone_rt_spec(
@@ -346,7 +370,11 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "intermodal_planner": "supported (Muoversi in Lombardia /planner/api)",
         "static_gtfs": "supported via BusOne ('autoguidovie', personal/non-commercial)",
         "realtime": "supported via BusOne GTFS-RT ('autoguidovie': TripUpdates & VehiclePositions)",
-        "alerts": "supported (6 regional Autoguidovie RSS feeds + Muoversi notices)",
+        "alerts": (
+            "supported (6 Autoguidovie RSS feeds with <linea> tags: cremona, milanosudest, "
+            "monzabrianza, crema, paderno, milanosudovest + Muoversi notices; Pavia relies on "
+            "Muoversi notices rather than a dedicated Autoguidovie RSS feed)"
+        ),
         "gaps_and_reasons": (
             "agenziatpl.it lists Autoguidovie GTFS as unavailable. BusOne feed requires "
             "TPL_LOMBARDIA_ENABLE_BUSONE=1 and is limited to personal/non-commercial/NGO use."
@@ -372,9 +400,9 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "realtime": "unavailable (no public real-time API)",
         "alerts": "partial (Muoversi in Lombardia notices)",
         "gaps_and_reasons": (
-            "usbshare.agenziatpl.it GTFS downloads return HTTP 503 Service Unavailable with unstable tokens. "
-            "Movibus, NET, STAV, and STIE publish only NeTEx Level 1 XML on CCISS NAP; AirPullman is absent "
-            "from both CCISS NAP and BusOne."
+            "usbshare.agenziatpl.it GTFS downloads return HTTP 503 Service Unavailable with unstable tokens, "
+            "and STIE is listed as unavailable on agenziatpl.it. Movibus, NET, STIE, and partial STAV schedules "
+            "publish only NeTEx Level 1 XML on CCISS NAP; AirPullman is absent from both CCISS NAP and BusOne."
         ),
     },
     # 2. Bacino di Bergamo
@@ -394,12 +422,19 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "bacino": "Bergamo",
         "operator": "Arriva Italia / SAB (Bergamo Trasporti Est/Ovest/Sud)",
         "intermodal_planner": "supported (Muoversi in Lombardia /planner/api)",
-        "static_gtfs": "supported via BusOne ('arriva', commercial allowed with attribution)",
-        "realtime": "supported via BusOne GTFS-RT ('arriva': TripUpdates & VehiclePositions)",
+        "static_gtfs": (
+            "supported via BusOne ('arriva'; upstream commercial allowed with attribution, "
+            "server hardcodes X-BusOne-Use: personal)"
+        ),
+        "realtime": (
+            "partial via BusOne GTFS-RT ('arriva': live GPS predominantly Brescia/Garda/Cremona; limited Bergamo SAB)"
+        ),
         "alerts": "partial (Muoversi in Lombardia notices)",
         "gaps_and_reasons": (
-            "Requires TPL_LOMBARDIA_ENABLE_BUSONE=1 for GTFS/GTFS-RT; smaller consortium partners "
-            "(TBSO/Locatelli) are published on CCISS NAP as NeTEx Level 1 XML."
+            "Requires TPL_LOMBARDIA_ENABLE_BUSONE=1 (TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables all "
+            "BusOne feeds including arriva and italo; this server hardcodes X-BusOne-Use: personal). "
+            "Live GPS coverage on 'arriva' is predominantly Brescia/Garda/Cremona with limited Bergamo SAB; "
+            "smaller consortium partners (TBSO/Locatelli) are published on CCISS NAP as NeTEx Level 1 XML."
         ),
     },
     # 3. Bacino di Brescia
@@ -419,12 +454,19 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "bacino": "Brescia",
         "operator": "Arriva Italia / SIA-SAIA (Trasporti Brescia Nord/Sud)",
         "intermodal_planner": "supported (Muoversi in Lombardia /planner/api)",
-        "static_gtfs": "supported via BusOne ('arriva', commercial allowed with attribution)",
-        "realtime": "supported via BusOne GTFS-RT ('arriva': TripUpdates & VehiclePositions)",
+        "static_gtfs": (
+            "supported via BusOne ('arriva'; upstream commercial allowed with attribution, "
+            "server hardcodes X-BusOne-Use: personal)"
+        ),
+        "realtime": (
+            "supported via BusOne GTFS-RT ('arriva': TripUpdates & VehiclePositions; "
+            "live GPS predominantly Brescia/Garda/Cremona, limited Bergamo SAB)"
+        ),
         "alerts": "partial (Muoversi in Lombardia notices)",
         "gaps_and_reasons": (
-            "Requires TPL_LOMBARDIA_ENABLE_BUSONE=1 for GTFS/GTFS-RT; Trasporti Brescia Nord/Sud "
-            "schedules also exist on CCISS NAP as NeTEx Level 1 XML."
+            "Requires TPL_LOMBARDIA_ENABLE_BUSONE=1 (TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables all "
+            "BusOne feeds including arriva and italo; this server hardcodes X-BusOne-Use: personal). "
+            "Trasporti Brescia Nord/Sud schedules also exist on CCISS NAP as NeTEx Level 1 XML."
         ),
     },
     # 4. Bacino di Como, Lecco e Varese
@@ -437,7 +479,8 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "alerts": "partial (Muoversi in Lombardia notices)",
         "gaps_and_reasons": (
             "Official CLV agency GTFS ZIP on tplcomoleccovarese.it is expired (Winter 2025-2026). "
-            "Current ASF GTFS/GTFS-RT is served via BusOne (personal/non-commercial/NGO use)."
+            "Current ASF GTFS/GTFS-RT is served via BusOne and requires TPL_LOMBARDIA_ENABLE_BUSONE=1 "
+            "(personal/non-commercial/NGO use)."
         ),
     },
     {
@@ -451,14 +494,24 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
     },
     {
         "bacino": "Como, Lecco, Varese",
-        "operator": "Linee Lecco, Arriva Lecco / Addabus, FNMA, AMSC, SACO",
+        "operator": "Linee Lecco, Arriva Lecco / Addabus, FNMA, AMSC (Gallarate), SACO",
         "intermodal_planner": "supported (Muoversi in Lombardia /planner/api stops, timetables, routing)",
-        "static_gtfs": "partial (Arriva Lecco via BusOne 'arriva'; CLV agency ZIPs expired)",
-        "realtime": "partial (Arriva Lecco via BusOne 'arriva'; none public for Linee Lecco/FNMA/AMSC/SACO)",
+        "static_gtfs": (
+            "partial (Arriva Lecco via BusOne 'arriva' — upstream commercial allowed with attribution, "
+            "server hardcodes X-BusOne-Use: personal; CLV agency ZIPs expired)"
+        ),
+        "realtime": (
+            "partial (Arriva Lecco via BusOne 'arriva', though live GPS is predominantly "
+            "Brescia/Garda/Cremona with limited Bergamo SAB; none public for "
+            "Linee Lecco/FNMA/AMSC (Gallarate)/SACO)"
+        ),
         "alerts": "partial (Muoversi in Lombardia notices)",
         "gaps_and_reasons": (
-            "All 8 GTFS ZIPs on tplcomoleccovarese.it are expired Winter 2025-2026 snapshots "
-            "(max dates Jan-Aug 2026). Updated static schedules exist on CCISS NAP as NeTEx Level 1 XML."
+            "Arriva Lecco GTFS/GTFS-RT via BusOne requires TPL_LOMBARDIA_ENABLE_BUSONE=1 "
+            "(TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables all BusOne feeds including arriva and italo; "
+            "this server hardcodes X-BusOne-Use: personal). All 8 GTFS ZIPs on tplcomoleccovarese.it are "
+            "expired Winter 2025-2026 snapshots (max dates Jan-Aug 2026). Updated static schedules exist "
+            "on CCISS NAP as NeTEx Level 1 XML."
         ),
     },
     # 5. Bacino di Cremona e Mantova
@@ -475,10 +528,20 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "bacino": "Cremona, Mantova",
         "operator": "Arriva Italia / KM Cremona & Autoguidovie (Cremona, Crema)",
         "intermodal_planner": "supported (Muoversi in Lombardia /planner/api)",
-        "static_gtfs": "supported via BusOne ('arriva' commercial OK; 'autoguidovie' personal/non-commercial)",
-        "realtime": "supported via BusOne GTFS-RT ('arriva' & 'autoguidovie')",
+        "static_gtfs": (
+            "supported via BusOne ('arriva' upstream commercial allowed with attribution, server hardcodes "
+            "X-BusOne-Use: personal; 'autoguidovie' personal/non-commercial)"
+        ),
+        "realtime": (
+            "supported via BusOne GTFS-RT ('arriva' live GPS predominantly Brescia/Garda/Cremona, "
+            "limited Bergamo SAB & 'autoguidovie')"
+        ),
         "alerts": "supported (Autoguidovie Cremona & Crema RSS feeds + Muoversi notices)",
-        "gaps_and_reasons": "Requires TPL_LOMBARDIA_ENABLE_BUSONE=1 for static GTFS and GTFS-RT.",
+        "gaps_and_reasons": (
+            "Requires TPL_LOMBARDIA_ENABLE_BUSONE=1 for static GTFS and GTFS-RT "
+            "(TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables all BusOne feeds including arriva and italo; "
+            "this server hardcodes X-BusOne-Use: personal)."
+        ),
     },
     # 6. Bacino di Sondrio
     {
@@ -502,7 +565,10 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "alerts": "supported (Trenord direttrici status/severity/news + Muoversi notices)",
         "gaps_and_reasons": (
             "Trenord E015 GTFS-RT v2.0 requires E015 registration and trenord.it /mia/bff/train is AES-encrypted; "
-            "ViaggiaTreno natively covers all Trenord & FerrovieNord trains in plain JSON without auth."
+            "ViaggiaTreno natively covers all Trenord & FerrovieNord trains in plain JSON without auth, though "
+            "viaggiatreno.it occasionally returns Akamai HTTP 403 / rate-limiting on cloud or automated IPs "
+            "(search_rail_stations automatically degrades to Trenord /store-api/stations, while native "
+            "alternatives plan_rail_trip, get_trenord_direttrici, and gtfs_stop_ephemeris('trenord') are unaffected)."
         ),
     },
     {
@@ -514,18 +580,26 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "alerts": "partial (ViaggiaTreno train notices + Muoversi)",
         "gaps_and_reasons": (
             "Static GTFS via BusOne requires TPL_LOMBARDIA_ENABLE_BUSONE=1 (personal/non-commercial/NGO); "
-            "live tracking and LeFrecce trip planning work natively without BusOne."
+            "live tracking and LeFrecce trip planning work natively without BusOne. Note that viaggiatreno.it "
+            "occasionally returns Akamai HTTP 403 / rate-limiting on cloud or automated IPs "
+            "(search_rail_stations automatically degrades to Trenord /store-api/stations, while native "
+            "alternatives plan_rail_trip, get_trenord_direttrici, and gtfs_stop_ephemeris('trenord') are unaffected)."
         ),
     },
     {
         "bacino": "Nazionale (Alta Velocità)",
         "operator": "Italo NTV (High-Speed Rail)",
         "intermodal_planner": "unavailable (not in LeFrecce BFF or Muoversi)",
-        "static_gtfs": "supported via BusOne ('italo', commercial allowed, extended route_type=101)",
+        "static_gtfs": (
+            "supported via BusOne ('italo', extended route_type=101; upstream commercial allowed with "
+            "attribution, server hardcodes X-BusOne-Use: personal)"
+        ),
         "realtime": "unavailable (not exposed on ViaggiaTreno)",
         "alerts": "unavailable (no public no-auth alerts API)",
         "gaps_and_reasons": (
-            "Not included in RFI ViaggiaTreno or LeFrecce; static schedules available via BusOne ('italo')."
+            "Not included in RFI ViaggiaTreno or LeFrecce; static schedules via BusOne ('italo') require "
+            "TPL_LOMBARDIA_ENABLE_BUSONE=1 (TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables all BusOne feeds "
+            "including arriva and italo; this server hardcodes X-BusOne-Use: personal)."
         ),
     },
     # 8. Lake Ferries
@@ -556,15 +630,22 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
     },
 ]
 
+
+def get_operator_coverage() -> list[dict[str, Any]]:
+    """Return a shallow-copied list of operator coverage rows so callers cannot mutate module state."""
+    return [dict(row) for row in OPERATOR_COVERAGE]
+
+
 __all__ = [
     "BUSONE_CLIENT_HEADER",
     "BUSONE_RT_FEEDS",
     "BUSONE_USE_HEADER",
-    "BusOneRtFeedSpec",
-    "Config",
     "DEFAULT_USER_AGENT",
     "GTFS_FEEDS",
-    "GtfsFeedSpec",
     "OPERATOR_COVERAGE",
     "ROME_TZ",
+    "BusOneRtFeedSpec",
+    "Config",
+    "GtfsFeedSpec",
+    "get_operator_coverage",
 ]
