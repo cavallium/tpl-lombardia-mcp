@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import __version__
@@ -45,6 +46,21 @@ GtfsFeedId = Literal[
 
 BusOneOperator = Literal["arriva", "brescia", "autoguidovie", "starmobility", "asf"]
 
+AlertSourceLiteral = Literal[
+    "atm",
+    "trenord",
+    "autoguidovie",
+    "navigazione_laghi",
+    "muoversi",
+]
+
+_READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=True,
+)
+
 
 @dataclass
 class AppContext:
@@ -69,7 +85,10 @@ def _parse_rome_datetime(date_str: str | None, time_str: str | None) -> datetime
 
 
 def _get_app_context(ctx: Context[AppContext, Any]) -> AppContext:
-    return ctx.request_context.lifespan_context
+    app_ctx = ctx.request_context.lifespan_context
+    if not isinstance(app_ctx, AppContext):
+        raise RuntimeError("Application context is not initialized.")
+    return app_ctx
 
 
 async def _run_tool(fn: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
@@ -78,6 +97,23 @@ async def _run_tool(fn: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, An
         return await fn()
     except (UpstreamError, ValueError) as exc:
         return {"error": format_error_dict(exc, default_source="input")}
+
+
+def _format_busone_note(enabled: bool) -> str:
+    """Describe runtime BusOne proxy status and commercial-use caveats."""
+    if enabled:
+        return (
+            "BusOne proxy is enabled with X-BusOne-Use: personal hardcoded (no commercial header mode). "
+            "Setting TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables ALL BusOne-proxied feeds "
+            "(including 'arriva' and 'italo', even though upstream BusOne permits commercial use for "
+            "those two with attribution)."
+        )
+    return (
+        "BusOne proxy is disabled (TPL_LOMBARDIA_ENABLE_BUSONE=0), globally disabling ALL "
+        "BusOne-proxied feeds (including 'arriva' and 'italo', even though upstream BusOne permits "
+        "commercial use for those two with attribution; this server hardcodes X-BusOne-Use: personal "
+        "with no commercial header mode). Only official feeds and native public APIs are active."
+    )
 
 
 def _build_app_context(cfg: Config, http: HttpClient) -> AppContext:
@@ -101,35 +137,8 @@ def _build_app_context(cfg: Config, http: HttpClient) -> AppContext:
     )
 
 
-def create_server(
-    config: Config | None = None,
-    *,
-    http_client: HttpClient | None = None,
-) -> MCPServer[AppContext]:
-    """Create and configure the tpl-lombardia-mcp server with all 15 transit tools."""
-    if http_client is not None:
-        if config is not None and config != http_client.config:
-            raise ValueError("Provided config does not match http_client.config.")
-        resolved_config = http_client.config
-    else:
-        resolved_config = config if config is not None else Config.from_env()
-
-    @asynccontextmanager
-    async def lifespan(_server: MCPServer[AppContext]) -> AsyncGenerator[AppContext, None]:
-        if http_client is not None:
-            yield _build_app_context(resolved_config, http_client)
-        else:
-            async with HttpClient(resolved_config) as http:
-                yield _build_app_context(resolved_config, http)
-
-    server: MCPServer[AppContext] = MCPServer(
-        name="tpl-lombardia-mcp",
-        instructions=SERVER_INSTRUCTIONS,
-        version=__version__,
-        lifespan=lifespan,
-    )
-
-    @server.tool()
+def _register_coverage_tools(server: MCPServer[AppContext]) -> None:
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def list_coverage(
         ctx: Context[AppContext, Any],
         include_cache_status: Annotated[
@@ -154,17 +163,7 @@ def create_server(
             return {
                 "version": __version__,
                 "busone_enabled": app.config.enable_busone,
-                "busone_note": (
-                    "BusOne proxy is enabled with X-BusOne-Use: personal hardcoded (no commercial header mode). "
-                    "Setting TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables ALL BusOne-proxied feeds "
-                    "(including 'arriva' and 'italo', even though upstream BusOne permits commercial use for "
-                    "those two with attribution)."
-                    if app.config.enable_busone
-                    else "BusOne proxy is disabled (TPL_LOMBARDIA_ENABLE_BUSONE=0), globally disabling ALL "
-                    "BusOne-proxied feeds (including 'arriva' and 'italo', even though upstream BusOne permits "
-                    "commercial use for those two with attribution; this server hardcodes X-BusOne-Use: personal "
-                    "with no commercial header mode). Only official feeds and native public APIs are active."
-                ),
+                "busone_note": _format_busone_note(app.config.enable_busone),
                 "cache_dir": str(app.config.cache_dir),
                 "gtfs_ttl_hours": app.config.gtfs_ttl_hours,
                 "gtfs_feeds": gtfs_feeds,
@@ -176,7 +175,9 @@ def create_server(
 
         return await _run_tool(_op)
 
-    @server.tool()
+
+def _register_muoversi_tools(server: MCPServer[AppContext]) -> None:
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def plan_lombardia_trip(
         ctx: Context[AppContext, Any],
         origin: Annotated[str, Field(description="Origin stop name, station, or locality in Lombardia.")],
@@ -210,11 +211,11 @@ def create_server(
             Field(description="If true, interpret date/time as desired arrival time instead of departure time."),
         ] = False,
         modes: Annotated[
-            list[str] | None,
+            list[str | int] | None,
             Field(
                 description=(
                     "Optional transport modes (names or numeric codes): "
-                    "'train'/'1', 'metro'/'2', 'bus'/'3', 'tram'/'4', 'ferry'/'5', 'cableway'/'6'."
+                    "'train'/1, 'metro'/2, 'bus'/3, 'tram'/4, 'ferry'/5, 'cableway'/6."
                 )
             ),
         ] = None,
@@ -243,7 +244,7 @@ def create_server(
             )
         )
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def search_lombardia_stops(
         ctx: Context[AppContext, Any],
         query: Annotated[
@@ -256,22 +257,24 @@ def create_server(
         ] = "stops",
         lat: Annotated[
             float | None,
-            Field(description="WGS84 latitude (applies only to kind='nearby', together with lon)."),
+            Field(description="WGS84 latitude (applies only to kind='nearby', together with lon; rejected otherwise)."),
         ] = None,
         lon: Annotated[
             float | None,
-            Field(description="WGS84 longitude (applies only to kind='nearby', together with lat)."),
+            Field(
+                description="WGS84 longitude (applies only to kind='nearby', together with lat; rejected otherwise)."
+            ),
         ] = None,
         max_distance_m: Annotated[
             int,
             Field(description="Search radius in meters (applies only to kind='nearby'; clamped to 1..50000)."),
         ] = 500,
         modes: Annotated[
-            list[str] | None,
+            list[str | int] | None,
             Field(
                 description=(
-                    "Optional transport mode filter (applies only to kind='nearby'): "
-                    "'train'/'1', 'metro'/'2', 'bus'/'3', 'tram'/'4', 'ferry'/'5', 'cableway'/'6'."
+                    "Optional transport mode filter (applies only to kind='nearby'; rejected otherwise): "
+                    "'train'/1, 'metro'/2, 'bus'/3, 'tram'/4, 'ferry'/5, 'cableway'/6."
                 )
             ),
         ] = None,
@@ -291,7 +294,7 @@ def create_server(
             )
         )
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_lombardia_stop_timetable(
         ctx: Context[AppContext, Any],
         stop: Annotated[str, Field(description="Lombardia stop name.")],
@@ -312,11 +315,11 @@ def create_server(
             Field(description="Start time in Europe/Rome (HH:MM or HH:MM:SS; defaults to now)."),
         ] = None,
         modes: Annotated[
-            list[str] | None,
+            list[str | int] | None,
             Field(
                 description=(
-                    "Optional transport modes: "
-                    "'train'/'1', 'metro'/'2', 'bus'/'3', 'tram'/'4', 'ferry'/'5', 'cableway'/'6'."
+                    "Optional transport modes (names or numeric codes): "
+                    "'train'/1, 'metro'/2, 'bus'/3, 'tram'/4, 'ferry'/5, 'cableway'/6."
                 )
             ),
         ] = None,
@@ -341,7 +344,9 @@ def create_server(
             )
         )
 
-    @server.tool()
+
+def _register_rail_tools(server: MCPServer[AppContext]) -> None:
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def search_rail_stations(
         ctx: Context[AppContext, Any],
         query: Annotated[str, Field(description="Rail station name or substring (accent-insensitive).")],
@@ -351,7 +356,7 @@ def create_server(
         app = _get_app_context(ctx)
         return await _run_tool(lambda: app.rail.search_stations(query, limit=limit))
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_station_board(
         ctx: Context[AppContext, Any],
         station: Annotated[str, Field(description="ViaggiaTreno station S-code (e.g. 'S01700') or station name.")],
@@ -383,7 +388,7 @@ def create_server(
 
         return await _run_tool(_op)
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_train_status(
         ctx: Context[AppContext, Any],
         train_number: Annotated[str | int, Field(description="Train number (digits, e.g. '2227' or 2227).")],
@@ -401,11 +406,13 @@ def create_server(
             )
         )
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def plan_rail_trip(
         ctx: Context[AppContext, Any],
-        origin: Annotated[str, Field(description="Origin station name or LeFrecce numeric station ID.")],
-        destination: Annotated[str, Field(description="Destination station name or LeFrecce numeric station ID.")],
+        origin: Annotated[str | int, Field(description="Origin station name or LeFrecce numeric station ID.")],
+        destination: Annotated[
+            str | int, Field(description="Destination station name or LeFrecce numeric station ID.")
+        ],
         date: Annotated[
             str | None,
             Field(description="Departure date in Europe/Rome (YYYY-MM-DD or DD/MM/YYYY; defaults to today)."),
@@ -434,7 +441,7 @@ def create_server(
             )
         )
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_trenord_direttrici(
         ctx: Context[AppContext, Any],
         query: Annotated[
@@ -447,7 +454,7 @@ def create_server(
         ] = False,
         news_limit: Annotated[
             int,
-            Field(description="Maximum number of news notices per direttrice (0..100)."),
+            Field(description="Maximum number of news notices per direttrice (0..20)."),
         ] = 3,
     ) -> dict[str, Any]:
         """Get live service status, severity codes, and notices across all 42 Trenord direttrici."""
@@ -460,7 +467,9 @@ def create_server(
             )
         )
 
-    @server.tool()
+
+def _register_realtime_bus_tools(server: MCPServer[AppContext]) -> None:
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_bus_realtime(
         ctx: Context[AppContext, Any],
         operator: Annotated[
@@ -522,7 +531,7 @@ def create_server(
             )
         )
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_apam_realtime(
         ctx: Context[AppContext, Any],
         stop: Annotated[str, Field(description="APAM Mantova stop name or stop code.")],
@@ -547,7 +556,7 @@ def create_server(
             )
         )
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_bikemi_stations(
         ctx: Context[AppContext, Any],
         query: Annotated[
@@ -563,9 +572,14 @@ def create_server(
             Field(description="Optional WGS84 longitude for proximity filtering/sorting (with lat)."),
         ] = None,
         radius_km: Annotated[
-            float,
-            Field(description="Search radius in km (> 0 and <= 500) applied when lat and lon are provided."),
-        ] = 1.0,
+            float | None,
+            Field(
+                description=(
+                    "Optional search radius in km (> 0 and <= 500); requires lat and lon, "
+                    "defaults to 1.0 km when coordinates are provided."
+                )
+            ),
+        ] = None,
         limit: Annotated[int, Field(description="Maximum number of stations to return (1..100).")] = 15,
     ) -> dict[str, Any]:
         """Get live Milano BikeMi bike/e-bike/dock availability by query or coordinates."""
@@ -580,11 +594,13 @@ def create_server(
             )
         )
 
-    @server.tool()
+
+def _register_alert_tools(server: MCPServer[AppContext]) -> None:
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def get_lombardia_alerts(
         ctx: Context[AppContext, Any],
         sources: Annotated[
-            list[str] | None,
+            list[AlertSourceLiteral] | None,
             Field(
                 description=(
                     "Optional subset of sources: 'atm', 'trenord', 'autoguidovie', "
@@ -603,15 +619,18 @@ def create_server(
     ) -> dict[str, Any]:
         """Aggregate live alerts & ATM Metro M1-M5 status (atm, trenord, autoguidovie, navigazione_laghi, muoversi)."""
         app = _get_app_context(ctx)
+        source_list = [str(s) for s in sources] if sources is not None else None
         return await _run_tool(
             lambda: app.alerts.get_lombardia_alerts(
-                sources=sources,
+                sources=source_list,
                 lang=lang,
                 limit_per_source=limit_per_source,
             )
         )
 
-    @server.tool()
+
+def _register_gtfs_tools(server: MCPServer[AppContext]) -> None:
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def gtfs_search(
         ctx: Context[AppContext, Any],
         feed_id: Annotated[GtfsFeedId, Field(description="Static GTFS feed identifier.")],
@@ -630,20 +649,31 @@ def create_server(
         ] = None,
         lat: Annotated[
             float | None,
-            Field(description="Optional WGS84 latitude for proximity search (applies only to kind='stops', with lon)."),
+            Field(
+                description=(
+                    "Optional WGS84 latitude for proximity search "
+                    "(applies only to kind='stops', with lon; rejected for kind='routes')."
+                )
+            ),
         ] = None,
         lon: Annotated[
             float | None,
             Field(
-                description="Optional WGS84 longitude for proximity search (applies only to kind='stops', with lat)."
+                description=(
+                    "Optional WGS84 longitude for proximity search "
+                    "(applies only to kind='stops', with lat; rejected for kind='routes')."
+                )
             ),
         ] = None,
         radius_km: Annotated[
-            float,
+            float | None,
             Field(
-                description="Search radius in km (> 0 and <= 500) applied when lat/lon are provided with kind='stops'."
+                description=(
+                    "Optional search radius in km (> 0 and <= 500) for kind='stops'; requires lat and lon, "
+                    "defaults to 1.0 km when coordinates are provided. Rejected for kind='routes'."
+                )
             ),
-        ] = 1.0,
+        ] = None,
         limit: Annotated[int, Field(description="Maximum matches to return (1..100).")] = 20,
         refresh: Annotated[
             bool,
@@ -665,12 +695,12 @@ def create_server(
             )
         )
 
-    @server.tool()
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
     async def gtfs_stop_ephemeris(
         ctx: Context[AppContext, Any],
         feed_id: Annotated[GtfsFeedId, Field(description="Static GTFS feed identifier.")],
         stop: Annotated[
-            str,
+            str | int,
             Field(description="Stop identifier: exact stop_id, stop_code, or stop name (expands parent_station hubs)."),
         ],
         date: Annotated[
@@ -697,8 +727,12 @@ def create_server(
             ),
         ] = None,
         route_short_name: Annotated[
-            str | None,
-            Field(description="Optional route filter matching route_short_name or route_id (e.g. 'M1' on ATM Milano)."),
+            str | int | None,
+            Field(
+                description=(
+                    "Optional route filter matching route_short_name or route_id (e.g. 'M1' or 90 on ATM Milano)."
+                )
+            ),
         ] = None,
         include_arrivals: Annotated[
             bool,
@@ -731,6 +765,40 @@ def create_server(
             )
         )
 
+
+def create_server(
+    config: Config | None = None,
+    *,
+    http_client: HttpClient | None = None,
+) -> MCPServer[AppContext]:
+    """Create and configure the tpl-lombardia-mcp server with all 15 transit tools."""
+    if http_client is not None:
+        if config is not None and config != http_client.config:
+            raise ValueError("Provided config does not match http_client.config.")
+        resolved_config = http_client.config
+    else:
+        resolved_config = config if config is not None else Config.from_env()
+
+    @asynccontextmanager
+    async def lifespan(_server: MCPServer[AppContext]) -> AsyncGenerator[AppContext, None]:
+        if http_client is not None:
+            yield _build_app_context(resolved_config, http_client)
+        else:
+            async with HttpClient(resolved_config) as http:
+                yield _build_app_context(resolved_config, http)
+
+    server: MCPServer[AppContext] = MCPServer(
+        name="tpl-lombardia-mcp",
+        instructions=SERVER_INSTRUCTIONS,
+        version=__version__,
+        lifespan=lifespan,
+    )
+    _register_coverage_tools(server)
+    _register_muoversi_tools(server)
+    _register_rail_tools(server)
+    _register_realtime_bus_tools(server)
+    _register_alert_tools(server)
+    _register_gtfs_tools(server)
     return server
 
 
@@ -741,7 +809,10 @@ def main() -> None:
 
 __all__ = [
     "SERVER_INSTRUCTIONS",
+    "AlertSourceLiteral",
     "AppContext",
+    "BusOneOperator",
+    "GtfsFeedId",
     "create_server",
     "main",
 ]

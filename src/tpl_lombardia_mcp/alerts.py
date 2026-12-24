@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
 
-from ._utils import clamp_limit, clean_str, format_error_dict, strip_html
+from ._utils import clamp_limit, clean_str, format_error_dict, gather_catching_exceptions, strip_html
 from .http_client import HttpClient, UpstreamError
 
 ATM_ALERT_BASE_URL = "https://alert.atm.it"
@@ -91,6 +90,36 @@ def _normalize_lang(lang: str) -> str:
     return norm_lang
 
 
+def _validate_selection(
+    values: Any,
+    valid_set: Collection[str],
+    param_name: str,
+    *,
+    item_label: str | None = None,
+) -> list[str]:
+    valid_list = ", ".join(valid_set)
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Iterable):
+        raise ValueError(
+            f"{param_name} must be a list of strings, not {type(values).__name__}. Valid {param_name}: {valid_list}."
+        )
+    selected: list[str] = []
+    seen: set[str] = set()
+    invalid: list[str] = []
+    for raw_item in values:
+        item = raw_item.strip().lower() if isinstance(raw_item, str) else ""
+        if item not in valid_set:
+            invalid.append(str(raw_item))
+        elif item not in seen:
+            seen.add(item)
+            selected.append(item)
+    if invalid:
+        label = item_label or param_name
+        raise ValueError(f"Unknown {label}: {', '.join(invalid)}. Valid {param_name}: {valid_list}.")
+    if not selected:
+        raise ValueError(f"{param_name} must not be empty. Valid {param_name}: {valid_list}.")
+    return selected
+
+
 class _AtmMetroStatusParser(HTMLParser):
     """Parse ATM homepage HTML elements with id M1_Stato..M5_Stato (exact or ASP.NET prefixed)."""
 
@@ -139,7 +168,7 @@ class _AtmMetroStatusParser(HTMLParser):
 
         if self._active_line is not None:
             is_implicit_boundary = (
-                (matched is not None and matched != self._active_line)
+                (matched is not None and t not in _VOID_TAGS and matched != self._active_line)
                 or (t in ("td", "th", "tr") and "table" not in self._tag_stack)
                 or (
                     len(self._tag_stack) == 1
@@ -265,6 +294,7 @@ def parse_rss(
             continue
         title = ""
         description = ""
+        encoded_content = ""
         link = ""
         fallback_link = ""
         pub_date = ""
@@ -279,6 +309,8 @@ def parse_rss(
                 title = strip_html(_element_inner_html(child))
             elif child_tag in ("description", "summary", "content") and not description:
                 description = strip_html(_element_inner_html(child))
+            elif child_tag == "encoded" and not encoded_content:
+                encoded_content = strip_html(_element_inner_html(child))
             elif child_tag == "link":
                 candidate_link = (child.attrib.get("href") or "").strip() or text
                 if candidate_link:
@@ -287,6 +319,10 @@ def parse_rss(
                         link = candidate_link
                     elif not fallback_link:
                         fallback_link = candidate_link
+            elif child_tag == "guid" and not fallback_link:
+                is_permalink = (child.attrib.get("isPermaLink") or "").strip().lower()
+                if is_permalink != "false" and text.lower().startswith(("http://", "https://")):
+                    fallback_link = text
             elif child_tag in ("pubdate", "date", "published") and not pub_date:
                 pub_date = text
             elif child_tag == "updated" and not updated:
@@ -295,10 +331,15 @@ def parse_rss(
                 seen_lines.add(text)
                 lines.append(text)
 
+        final_description = description or encoded_content
+        final_link = link or fallback_link
+        if not title and not final_description and not final_link:
+            continue
+
         entry: dict[str, Any] = {
             "title": title,
-            "description": description,
-            "link": link or fallback_link,
+            "description": final_description,
+            "link": final_link,
             "pub_date": pub_date or updated,
         }
         if include_lines or lines:
@@ -334,8 +375,8 @@ def _parse_rss_pub_date(pub_date: str | None) -> float | None:
 
 def _parse_atm_alert_payload(payload: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
     def _clean_one(obj: Mapping[str, Any]) -> dict[str, Any] | None:
-        title = strip_html(clean_str(obj.get("alert_title")) or "")
-        text = strip_html(clean_str(obj.get("alert_text")) or "")
+        title = strip_html(clean_str(obj.get("alert_title")))
+        text = strip_html(clean_str(obj.get("alert_text")))
         alert_id = obj.get("id")
         id_empty_or_zero = (
             alert_id is None
@@ -380,7 +421,7 @@ class AlertsClient:
 
         metro_url = ATM_HOME_URL_EN if norm_lang == "en" else ATM_HOME_URL
 
-        alert_res, metro_res, rss_res = await asyncio.gather(
+        alert_res, metro_res, rss_res = await gather_catching_exceptions(
             self.http.get_json(
                 f"{ATM_ALERT_BASE_URL}/{norm_lang}",
                 source="atm:alert",
@@ -396,18 +437,12 @@ class AlertsClient:
                 source="atm:rss",
                 cache_ttl=300.0,
             ),
-            return_exceptions=True,
         )
-        for outcome in (alert_res, metro_res, rss_res):
-            if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
-                raise outcome
 
         errors: list[dict[str, Any]] = []
 
         service_alert: dict[str, Any] | list[dict[str, Any]] | None = None
-        if isinstance(alert_res, BaseException):
-            if not isinstance(alert_res, Exception):
-                raise alert_res
+        if isinstance(alert_res, Exception):
             errors.append(format_error_dict(alert_res, default_source="atm:alert"))
         elif alert_res is not None and not isinstance(alert_res, (Mapping, list)):
             errors.append(
@@ -419,18 +454,14 @@ class AlertsClient:
         else:
             service_alert = _parse_atm_alert_payload(alert_res)
 
-        if isinstance(metro_res, BaseException):
-            if not isinstance(metro_res, Exception):
-                raise metro_res
+        if isinstance(metro_res, Exception):
             metro_status = dict.fromkeys(_METRO_LINES, "unknown")
             errors.append(format_error_dict(metro_res, default_source="atm:metro_status"))
         else:
             metro_status = parse_atm_metro_status(metro_res)
 
         infomobility_news: list[dict[str, Any]] = []
-        if isinstance(rss_res, BaseException):
-            if not isinstance(rss_res, Exception):
-                raise rss_res
+        if isinstance(rss_res, Exception):
             errors.append(format_error_dict(rss_res, default_source="atm:rss"))
         else:
             try:
@@ -455,27 +486,18 @@ class AlertsClient:
     ) -> dict[str, Any]:
         """Fetch Autoguidovie regional RSS feeds concurrently with partial-failure tolerance."""
         effective_limit = clamp_limit(limit, default=10, max_limit=100)
-        valid_list = ", ".join(AUTOGUIDOVIE_RSS_FEEDS.keys())
 
         if areas is None:
             selected_areas = list(AUTOGUIDOVIE_RSS_FEEDS.keys())
         else:
-            if not areas:
-                raise ValueError(f"areas must not be empty. Valid areas: {valid_list}.")
-            selected_areas = []
-            seen: set[str] = set()
-            invalid: list[str] = []
-            for raw_area in areas:
-                area = raw_area.strip().lower() if isinstance(raw_area, str) else ""
-                if area not in AUTOGUIDOVIE_RSS_FEEDS:
-                    invalid.append(str(raw_area))
-                elif area not in seen:
-                    seen.add(area)
-                    selected_areas.append(area)
-            if invalid:
-                raise ValueError(f"Unknown Autoguidovie area(s): {', '.join(invalid)}. Valid areas: {valid_list}.")
+            selected_areas = _validate_selection(
+                areas,
+                AUTOGUIDOVIE_RSS_FEEDS,
+                "areas",
+                item_label="Autoguidovie area(s)",
+            )
 
-        responses = await asyncio.gather(
+        responses = await gather_catching_exceptions(
             *(
                 self.http.get_text(
                     AUTOGUIDOVIE_RSS_FEEDS[area],
@@ -483,21 +505,15 @@ class AlertsClient:
                     cache_ttl=300.0,
                 )
                 for area in selected_areas
-            ),
-            return_exceptions=True,
+            )
         )
-        for resp in responses:
-            if isinstance(resp, BaseException) and not isinstance(resp, Exception):
-                raise resp
 
         sortable_alerts: list[tuple[tuple[bool, float, int, int], dict[str, Any]]] = []
         errors: list[dict[str, Any]] = []
 
         for area_idx, (area, resp) in enumerate(zip(selected_areas, responses, strict=True)):
             source_name = f"autoguidovie:{area}"
-            if isinstance(resp, BaseException):
-                if not isinstance(resp, Exception):
-                    raise resp
+            if isinstance(resp, Exception):
                 errors.append(format_error_dict(resp, default_source=source_name))
                 continue
             try:
@@ -519,11 +535,13 @@ class AlertsClient:
 
         sortable_alerts.sort(key=lambda entry: entry[0])
         all_alerts = [item for _, item in sortable_alerts]
+        alerts = all_alerts[:effective_limit]
 
         return {
             "source": "autoguidovie",
             "areas": selected_areas,
-            "alerts": all_alerts[:effective_limit],
+            "alerts": alerts,
+            "count": len(alerts),
             "total_matched": len(all_alerts),
             "errors": errors,
         }
@@ -543,7 +561,7 @@ class AlertsClient:
                 message="Unexpected non-list JSON response from Navigazione Laghi WP REST API.",
             )
 
-        alerts: list[dict[str, Any]] = []
+        all_alerts: list[dict[str, Any]] = []
         for post in payload:
             if not isinstance(post, Mapping):
                 continue
@@ -554,23 +572,23 @@ class AlertsClient:
             excerpt_raw = excerpt_obj.get("rendered") if isinstance(excerpt_obj, Mapping) else excerpt_obj
             content_raw = content_obj.get("rendered") if isinstance(content_obj, Mapping) else content_obj
 
-            alerts.append(
+            all_alerts.append(
                 {
                     "id": post.get("id"),
                     "date": post.get("date"),
                     "link": post.get("link"),
-                    "title": strip_html(clean_str(title_raw) or ""),
-                    "excerpt": strip_html(clean_str(excerpt_raw) or ""),
-                    "content": strip_html(clean_str(content_raw) or ""),
+                    "title": strip_html(clean_str(title_raw)),
+                    "excerpt": strip_html(clean_str(excerpt_raw)),
+                    "content": strip_html(clean_str(content_raw)),
                 }
             )
-            if len(alerts) >= effective_limit:
-                break
 
+        alerts = all_alerts[:effective_limit]
         return {
             "source": "navigazione_laghi",
             "alerts": alerts,
-            "total_matched": len(alerts),
+            "count": len(alerts),
+            "total_matched": len(all_alerts),
         }
 
     async def get_lombardia_alerts(
@@ -592,21 +610,12 @@ class AlertsClient:
             if self._get_muoversi_notices is not None:
                 selected.append("muoversi")
         else:
-            valid_sources_str = ", ".join(VALID_ALERT_SOURCES)
-            if not sources:
-                raise ValueError(f"sources must not be empty. Valid sources: {valid_sources_str}.")
-            selected = []
-            seen: set[str] = set()
-            invalid: list[str] = []
-            for raw_src in sources:
-                src = raw_src.strip().lower() if isinstance(raw_src, str) else ""
-                if src not in VALID_ALERT_SOURCES:
-                    invalid.append(str(raw_src))
-                elif src not in seen:
-                    seen.add(src)
-                    selected.append(src)
-            if invalid:
-                raise ValueError(f"Unknown alert source(s): {', '.join(invalid)}. Valid sources: {valid_sources_str}.")
+            selected = _validate_selection(
+                sources,
+                VALID_ALERT_SOURCES,
+                "sources",
+                item_label="alert source(s)",
+            )
 
         tasks: list[tuple[str, Awaitable[dict[str, Any]]]] = []
         errors: list[dict[str, Any]] = []
@@ -644,16 +653,11 @@ class AlertsClient:
                 else:
                     tasks.append((src, self._get_muoversi_notices(limit=effective_limit)))
 
-        raw_results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
-        for outcome in raw_results:
-            if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
-                raise outcome
+        raw_results = await gather_catching_exceptions(*(coro for _, coro in tasks))
 
         results_by_source: dict[str, Any] = {}
         for (src, _), outcome in zip(tasks, raw_results, strict=True):
-            if isinstance(outcome, BaseException):
-                if not isinstance(outcome, Exception):
-                    raise outcome
+            if isinstance(outcome, Exception):
                 errors.append(format_error_dict(outcome, default_source=src))
                 continue
             source_result: Any = outcome

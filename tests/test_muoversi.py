@@ -915,3 +915,51 @@ async def test_r3_validate_max_distance_and_bare_string_modes(tmp_path: Path) ->
         for bad_modes in ("train", "", b"train"):
             with pytest.raises(ValueError, match="modes"):
                 normalize_modes(bad_modes)  # type: ignore[arg-type]
+
+
+async def test_r4_search_rejects_nearby_only_params_for_text_kinds(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Should not have called {request.url}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        with pytest.raises(ValueError, match="lat, lon, and modes apply only when kind='nearby'"):
+            await client.search(kind="stops", query="Duomo", lat=45.4, lon=9.1)
+        with pytest.raises(ValueError, match="lat, lon, and modes apply only when kind='nearby'"):
+            await client.search(kind="stops", query="Duomo", modes=["bus"])
+        with pytest.raises(ValueError, match="lat, lon, and modes apply only when kind='nearby'"):
+            await client.search(kind="lines", query="M1", lat=45.4)
+        with pytest.raises(ValueError, match="lat, lon, and modes apply only when kind='nearby'"):
+            await client.search(kind="localities", query="Bergamo", lon=9.6)
+
+
+def test_r4_normalize_modes_integers_and_bool_rejection() -> None:
+    assert normalize_modes([1, 2]) == ["1", "2"]
+    assert normalize_modes((1, "bus", 6, 1)) == ["1", "3", "6"]
+    for bad_seq in ([True], [False], [1.5], [None]):
+        with pytest.raises(ValueError, match="Invalid transport mode"):
+            normalize_modes(bad_seq)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unknown transport mode"):
+        normalize_modes([7])
+
+
+async def test_r4_non_str_inputs_raise_value_error(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Should not have called {request.url}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        with pytest.raises(ValueError, match="kind"):
+            await client.search(kind=123, query="Duomo")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="query"):
+            await client.search(kind="stops", query=123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="query"):
+            await client.search(kind="nearby", lat=45.46, lon=9.19, query=123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="stop"):
+            await client.get_stop_timetable(123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="stop"):
+            await client.get_stop_timetable(123, lat=45.46, lon=9.19)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="origin"):
+            await client.plan_trip(123, "Bergamo")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="destination"):
+            await client.plan_trip("Milano", 123, destination_lat=45.69, destination_lon=9.67)  # type: ignore[arg-type]

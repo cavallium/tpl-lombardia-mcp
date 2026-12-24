@@ -202,10 +202,10 @@ GTFS_FEEDS: dict[str, GtfsFeedSpec] = {
     # BusOne Proxy feeds (gated by TPL_LOMBARDIA_ENABLE_BUSONE)
     "arriva": GtfsFeedSpec(
         feed_id="arriva",
-        name="Arriva Italia Lombardia (Bergamo SAB, Brescia SIA/SAIA, Cremona KM, Lecco)",
+        name="Arriva Italia Lombardia (Cremona KM & Brescia SIA/SAIA; minimal Bergamo, no Lecco)",
         url="https://proxy.busone.app/arriva/gtfs.zip",
-        bacino="Bergamo, Brescia, Cremona, Lecco",
-        operators=("Arriva Italia", "SAB Bergamo", "SIA/SAIA Brescia", "KM Cremona", "Arriva Lecco"),
+        bacino="Brescia, Cremona (minimal Bergamo; no Lecco)",
+        operators=("Arriva Italia", "KM Cremona", "SIA/SAIA Brescia", "SAB Bergamo (minimal)"),
         license=(
             "Upstream BusOne permits commercial use with attribution; this server hardcodes "
             "X-BusOne-Use: personal and TPL_LOMBARDIA_ENABLE_BUSONE=0 disables all BusOne feeds"
@@ -310,8 +310,8 @@ def _busone_rt_spec(
 BUSONE_RT_FEEDS: dict[str, BusOneRtFeedSpec] = {
     "arriva": _busone_rt_spec(
         slug="arriva",
-        name=("Arriva Italia Lombardia (live GPS predominantly Brescia/Garda/Cremona; limited Bergamo SAB; Lecco)"),
-        bacino="Bergamo, Brescia, Cremona, Lecco",
+        name="Arriva Italia Lombardia (predominantly Brescia/Garda/Cremona; minimal Bergamo SAB, no Lecco)",
+        bacino="Brescia, Cremona (minimal Bergamo; no Lecco)",
         operator_attribution=(
             "Arriva Italia (upstream BusOne permits commercial use with attribution; "
             "this server hardcodes X-BusOne-Use: personal and TPL_LOMBARDIA_ENABLE_BUSONE=0 "
@@ -423,18 +423,19 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "operator": "Arriva Italia / SAB (Bergamo Trasporti Est/Ovest/Sud)",
         "intermodal_planner": "supported (Muoversi in Lombardia /planner/api)",
         "static_gtfs": (
-            "supported via BusOne ('arriva'; upstream commercial allowed with attribution, "
-            "server hardcodes X-BusOne-Use: personal)"
+            "partial (minimal via BusOne 'arriva' — predominantly Cremona/Brescia with only ~16 Bergamo stops; "
+            "upstream commercial allowed with attribution, server hardcodes X-BusOne-Use: personal)"
         ),
         "realtime": (
-            "partial via BusOne GTFS-RT ('arriva': live GPS predominantly Brescia/Garda/Cremona; limited Bergamo SAB)"
+            "partial via BusOne GTFS-RT ('arriva': live GPS predominantly Brescia/Garda/Cremona; minimal Bergamo SAB)"
         ),
         "alerts": "partial (Muoversi in Lombardia notices)",
         "gaps_and_reasons": (
             "Requires TPL_LOMBARDIA_ENABLE_BUSONE=1 (TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables all "
             "BusOne feeds including arriva and italo; this server hardcodes X-BusOne-Use: personal). "
-            "Live GPS coverage on 'arriva' is predominantly Brescia/Garda/Cremona with limited Bergamo SAB; "
-            "smaller consortium partners (TBSO/Locatelli) are published on CCISS NAP as NeTEx Level 1 XML."
+            "BusOne 'arriva' GTFS/GTFS-RT predominantly covers Cremona and Brescia with only minimal Bergamo stops "
+            "(~16 stops); full Bergamo SAB and consortium partners (TBSO/Locatelli) schedules are published on "
+            "CCISS NAP as NeTEx Level 1 XML (use Muoversi in Lombardia /planner/api for full Bergamo timetables)."
         ),
     },
     # 3. Bacino di Brescia
@@ -460,7 +461,7 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         ),
         "realtime": (
             "supported via BusOne GTFS-RT ('arriva': TripUpdates & VehiclePositions; "
-            "live GPS predominantly Brescia/Garda/Cremona, limited Bergamo SAB)"
+            "predominantly Brescia/Garda/Cremona, minimal Bergamo SAB)"
         ),
         "alerts": "partial (Muoversi in Lombardia notices)",
         "gaps_and_reasons": (
@@ -497,21 +498,19 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
         "operator": "Linee Lecco, Arriva Lecco / Addabus, FNMA, AMSC (Gallarate), SACO",
         "intermodal_planner": "supported (Muoversi in Lombardia /planner/api stops, timetables, routing)",
         "static_gtfs": (
-            "partial (Arriva Lecco via BusOne 'arriva' — upstream commercial allowed with attribution, "
-            "server hardcodes X-BusOne-Use: personal; CLV agency ZIPs expired)"
+            "unavailable (BusOne 'arriva' contains no Lecco stops — Cremona/Brescia only with minimal Bergamo; "
+            "CLV agency ZIPs expired)"
         ),
         "realtime": (
-            "partial (Arriva Lecco via BusOne 'arriva', though live GPS is predominantly "
-            "Brescia/Garda/Cremona with limited Bergamo SAB; none public for "
-            "Linee Lecco/FNMA/AMSC (Gallarate)/SACO)"
+            "unavailable (BusOne 'arriva' does not cover Lecco; none public for "
+            "Linee Lecco/Arriva Lecco/FNMA/AMSC (Gallarate)/SACO)"
         ),
         "alerts": "partial (Muoversi in Lombardia notices)",
         "gaps_and_reasons": (
-            "Arriva Lecco GTFS/GTFS-RT via BusOne requires TPL_LOMBARDIA_ENABLE_BUSONE=1 "
-            "(TPL_LOMBARDIA_ENABLE_BUSONE=0 globally disables all BusOne feeds including arriva and italo; "
-            "this server hardcodes X-BusOne-Use: personal). All 8 GTFS ZIPs on tplcomoleccovarese.it are "
-            "expired Winter 2025-2026 snapshots (max dates Jan-Aug 2026). Updated static schedules exist "
-            "on CCISS NAP as NeTEx Level 1 XML."
+            "BusOne 'arriva' GTFS/GTFS-RT predominantly covers Cremona and Brescia (with minimal Bergamo and 0 Lecco "
+            "stops). All 8 GTFS ZIPs on tplcomoleccovarese.it are expired Winter 2025-2026 snapshots (max dates "
+            "Jan-Aug 2026). Updated static schedules exist on CCISS NAP as NeTEx Level 1 XML; use Muoversi in "
+            "Lombardia /planner/api for Lecco stops, timetables, and routing."
         ),
     },
     # 5. Bacino di Cremona e Mantova
@@ -533,8 +532,8 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
             "X-BusOne-Use: personal; 'autoguidovie' personal/non-commercial)"
         ),
         "realtime": (
-            "supported via BusOne GTFS-RT ('arriva' live GPS predominantly Brescia/Garda/Cremona, "
-            "limited Bergamo SAB & 'autoguidovie')"
+            "supported via BusOne GTFS-RT ('arriva' predominantly Brescia/Garda/Cremona, "
+            "minimal Bergamo SAB & 'autoguidovie')"
         ),
         "alerts": "supported (Autoguidovie Cremona & Crema RSS feeds + Muoversi notices)",
         "gaps_and_reasons": (

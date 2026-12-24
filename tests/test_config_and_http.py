@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +11,16 @@ import httpx
 import pytest
 
 from tpl_lombardia_mcp._utils import (
+    clamp_int,
     clamp_limit,
     clean_str,
     format_error_dict,
+    gather_catching_exceptions,
     get_str_field,
     parse_date_rome,
     parse_rome_datetime,
     parse_time_hms,
+    sanitize_coords,
     strip_html,
     to_bool,
     to_float,
@@ -148,9 +151,35 @@ class TestUtils:
         assert to_bool(None, default=True) is True
         assert to_bool(None, default=False) is False
 
+    def test_clamp_int(self) -> None:
+        assert clamp_int(10, default=20) == 10
+        assert clamp_int("15", default=20) == 15
+        assert clamp_int("  0 ", default=30, min_value=0, max_value=1440, param_name="window_minutes") == 0
+        assert clamp_int(-10, default=30, min_value=0, max_value=1440, param_name="window_minutes") == 0
+        assert clamp_int(5000, default=30, min_value=0, max_value=1440, param_name="window_minutes") == 1440
+        assert clamp_int(None, default=30, min_value=5, max_value=60, param_name="window_minutes") == 30
+        assert clamp_int(None, default=200, min_value=5, max_value=60, param_name="window_minutes") == 60
+        assert clamp_int(None, default=0, min_value=5, max_value=60, param_name="window_minutes") == 5
+
+        with pytest.raises(ValueError, match="window_minutes must be an integer, got boolean"):
+            clamp_int(True, default=10, param_name="window_minutes")
+        with pytest.raises(ValueError, match="window_minutes must be an integer, got boolean"):
+            clamp_int(False, default=10, param_name="window_minutes")
+        for bad_val in (1.5, float("nan"), "", "   ", "1.5", "abc", "\u0661\u0660", [5]):
+            with pytest.raises(ValueError, match="Invalid window_minutes"):
+                clamp_int(bad_val, default=10, param_name="window_minutes")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="min_value"):
+            clamp_int(5, default=10, min_value=True)
+        with pytest.raises(ValueError, match="max_value"):
+            clamp_int(5, default=10, max_value=False)
+        with pytest.raises(ValueError, match=r"max_value.*>= min_value"):
+            clamp_int(5, default=10, min_value=20, max_value=10)
+        with pytest.raises(ValueError, match="default"):
+            clamp_int(5, default=True)
+
     def test_clamp_limit(self) -> None:
         assert clamp_limit(10) == 10
-        assert clamp_limit("15") == 15  # type: ignore[arg-type]
+        assert clamp_limit("15") == 15
         assert clamp_limit(0) == 1
         assert clamp_limit(-5) == 1
         assert clamp_limit(500, max_limit=100) == 100
@@ -167,6 +196,34 @@ class TestUtils:
             clamp_limit(10, max_limit=0)
         with pytest.raises(ValueError, match="max_limit"):
             clamp_limit(10, max_limit=True)
+
+    def test_sanitize_coords(self) -> None:
+        assert sanitize_coords(45.4642, 9.19) == (pytest.approx(45.4642), pytest.approx(9.19))
+        assert sanitize_coords("45.4642", "9.19") == (pytest.approx(45.4642), pytest.approx(9.19))
+        assert sanitize_coords(["45.4642"], ("9.19",), unwrap_list=True) == (
+            pytest.approx(45.4642),
+            pytest.approx(9.19),
+        )
+        assert sanitize_coords(["45.4642"], ["9.19"], unwrap_list=False) == (None, None)
+        # Valid zero on a single axis (equator or prime meridian)
+        assert sanitize_coords(0.0, 9.19) == (0.0, pytest.approx(9.19))
+        assert sanitize_coords(45.0, 0.0) == (pytest.approx(45.0), 0.0)
+        # Reject Gulf of Guinea (0, 0) sentinel
+        assert sanitize_coords(0, 0) == (None, None)
+        assert sanitize_coords(0.0, 0.0) == (None, None)
+        assert sanitize_coords(-0.0, 0.0) == (None, None)
+        assert sanitize_coords("0", "0.0") == (None, None)
+        # Reject out-of-bounds, non-finite, missing, boolean
+        assert sanitize_coords(90.1, 9.0) == (None, None)
+        assert sanitize_coords(-90.1, 9.0) == (None, None)
+        assert sanitize_coords(45.0, 180.1) == (None, None)
+        assert sanitize_coords(45.0, -180.1) == (None, None)
+        assert sanitize_coords(float("nan"), 9.0) == (None, None)
+        assert sanitize_coords(45.0, float("inf")) == (None, None)
+        assert sanitize_coords(45.0, None) == (None, None)
+        assert sanitize_coords(None, 9.0) == (None, None)
+        assert sanitize_coords(True, 9.0) == (None, None)
+        assert sanitize_coords(45.0, False) == (None, None)
 
     def test_validate_coords(self) -> None:
         assert validate_coords(None, None) is None
@@ -201,9 +258,12 @@ class TestUtils:
     def test_validate_radius_km(self) -> None:
         assert validate_radius_km(None) is None
         assert validate_radius_km(5) == 5.0
+        assert validate_radius_km(5, required=True) == 5.0
         assert validate_radius_km(0.0, allow_zero=True) == 0.0
         assert validate_radius_km(500.0) == 500.0
 
+        with pytest.raises(ValueError, match="radius_km is required"):
+            validate_radius_km(None, required=True)
         with pytest.raises(ValueError, match="boolean"):
             validate_radius_km(True)
         with pytest.raises(ValueError, match="finite"):
@@ -278,6 +338,44 @@ class TestUtils:
         utc_now = datetime(2026, 12, 24, 13, 30, 0, tzinfo=UTC)
         assert parse_rome_datetime(None, None, now=utc_now) == datetime(2026, 12, 24, 14, 30, 0, tzinfo=ROME_TZ)
 
+        # Fall-back DST fold=1 preserved when defaulting time on the same Rome date (2026-10-25 02:30+01:00)
+        dst_fold1 = datetime(2026, 10, 25, 2, 30, 0, tzinfo=ROME_TZ, fold=1)
+        assert dst_fold1.utcoffset() == timedelta(hours=1)
+        res_same = parse_rome_datetime(None, None, now=dst_fold1)
+        assert res_same.fold == 1
+        assert res_same.isoformat() == "2026-10-25T02:30:00+01:00"
+        res_from_utc = parse_rome_datetime(None, None, now=datetime(2026, 10, 25, 1, 30, 0, tzinfo=UTC))
+        assert res_from_utc.fold == 1
+        assert res_from_utc.isoformat() == "2026-10-25T02:30:00+01:00"
+        res_explicit_same_date = parse_rome_datetime("2026-10-25", None, now=dst_fold1)
+        assert res_explicit_same_date.fold == 1
+        assert res_explicit_same_date.isoformat() == "2026-10-25T02:30:00+01:00"
+        # Explicit time or different date resets fold to 0
+        res_explicit_time = parse_rome_datetime(None, "02:30", now=dst_fold1)
+        assert res_explicit_time.fold == 0
+        assert res_explicit_time.isoformat() == "2026-10-25T02:30:00+02:00"
+        res_other_date = parse_rome_datetime("2026-10-26", None, now=dst_fold1)
+        assert res_other_date.fold == 0
+
+    async def test_gather_catching_exceptions(self) -> None:
+        async def _ok(val: int) -> int:
+            return val
+
+        async def _fail_exc() -> int:
+            raise ValueError("boom")
+
+        async def _fail_cancel() -> int:
+            raise asyncio.CancelledError()
+
+        results = await gather_catching_exceptions(_ok(1), _fail_exc(), _ok(3))
+        assert results[0] == 1
+        assert isinstance(results[1], ValueError)
+        assert str(results[1]) == "boom"
+        assert results[2] == 3
+
+        with pytest.raises(asyncio.CancelledError):
+            await gather_catching_exceptions(_ok(1), _fail_cancel())
+
     def test_strip_html(self) -> None:
         assert strip_html(None) == ""
         assert strip_html("") == ""
@@ -292,6 +390,10 @@ class TestUtils:
         assert strip_html("<style>.x { color: red; }</style><script>alert('x')</script><p>Visibile</p>") == "Visibile"
         # Self-closing script does not swallow subsequent text
         assert strip_html('<script src="a.js"/><p>OK</p>') == "OK"
+        # XML-namespaced XHTML tags (e.g. Atom type="xhtml")
+        assert strip_html("<ns0:script>bad()</ns0:script><ns0:p>A</ns0:p><ns0:p>B</ns0:p>") == "A B"
+        assert strip_html("<ns0:style>.x{}</ns0:style><ns0:div>X<ns0:br/>Y</ns0:div>") == "X Y"
+        assert strip_html('<ns0:script src="x.js"/><ns0:p>Keep</ns0:p>') == "Keep"
 
     def test_format_error_dict(self) -> None:
         err = UpstreamError("rail", "Blocked", status_code=403, hint="Use fallback")
@@ -487,6 +589,16 @@ class TestConfigAndCatalogs:
         assert "get_trenord_direttrici" not in trenitalia_row["gaps_and_reasons"]
         assert "gtfs_stop_ephemeris('trenord')" not in trenitalia_row["gaps_and_reasons"]
 
+        # Arriva feed accuracy: Cremona & Brescia covered, minimal Bergamo, no Lecco
+        assert "no Lecco" in GTFS_FEEDS["arriva"].name
+        assert "Arriva Lecco" not in GTFS_FEEDS["arriva"].operators
+        assert "no Lecco" in BUSONE_RT_FEEDS["arriva"].name
+        bergamo_arriva = next(r for r in OPERATOR_COVERAGE if r["bacino"] == "Bergamo" and "Arriva" in r["operator"])
+        assert bergamo_arriva["static_gtfs"].startswith("partial")
+        lecco_row = next(r for r in OPERATOR_COVERAGE if "Linee Lecco" in r["operator"])
+        assert lecco_row["static_gtfs"].startswith("unavailable")
+        assert lecco_row["realtime"].startswith("unavailable")
+
 
 class TestTTLCache:
     def test_set_get_and_expiry(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -546,6 +658,26 @@ class TestTTLCache:
         cache.set("inf_key", 1, ttl_seconds=float("inf"))
         cache.set("neg_key", 1, ttl_seconds=-5.0)
         assert len(cache) == 0
+
+    def test_existing_key_overwrite_refreshes_recency(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        now = [200.0]
+        monkeypatch.setattr("tpl_lombardia_mcp.http_client.time.monotonic", lambda: now[0])
+
+        cache = TTLCache(max_entries=2)
+        cache.set("a", "v1", ttl_seconds=10.0)
+        cache.set("b", "v2", ttl_seconds=10.0)
+        # Overwriting existing key 'a' updates value, refreshes TTL, and moves 'a' to most-recent
+        now[0] = 205.0
+        cache.set("a", "v1_updated", ttl_seconds=20.0)
+        # Adding 'c' should now evict oldest ('b'), preserving 'a'
+        cache.set("c", "v3", ttl_seconds=20.0)
+        assert len(cache) == 2
+        assert cache.get("b") is None
+        assert cache.get("a") == "v1_updated"
+        assert cache.get("c") == "v3"
+        # 'a' survived past original expiry (210.0) because TTL was refreshed to 225.0
+        now[0] = 215.0
+        assert cache.get("a") == "v1_updated"
 
 
 class TestPureHelpers:
@@ -946,10 +1078,25 @@ class TestHttpClient:
             assert not dest_cancel.exists()
 
             # 4. OSError during disk write cleans up partial file
-            def _boom_write(fh: Any, data: bytes) -> None:
-                raise OSError("No space left on device")
+            real_open = _open_dest_file
 
-            monkeypatch.setattr("tpl_lombardia_mcp.http_client._write_chunk", _boom_write)
+            class _FailingWriteFile:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def write(self, data: bytes) -> int:
+                    raise OSError("No space left on device")
+
+                def close(self) -> None:
+                    self._inner.close()
+
+            def _open_failing_file(dest_path: Path, opened: list[Any]) -> Any:
+                fh = real_open(dest_path, [])
+                wrapped = _FailingWriteFile(fh)
+                opened.append(wrapped)
+                return wrapped
+
+            monkeypatch.setattr("tpl_lombardia_mcp.http_client._open_dest_file", _open_failing_file)
             dest_oserr = tmp_path / "dl" / "oserr.zip"
             with pytest.raises(OSError, match="No space left on device"):
                 await http.stream_to_file("https://example.it/ok", dest_oserr, source="gtfs")
@@ -1032,3 +1179,197 @@ class TestHttpClient:
             assert len(opened_fhs) == 1
             assert opened_fhs[0].closed is True
             assert not dest.exists()
+
+    async def test_get_json_cache_immutability_and_same_url_isolation_with_get_text(self, tmp_path: Path) -> None:
+        calls = [0]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls[0] += 1
+            return httpx.Response(200, content=b'{"items": [1, 2], "meta": {"ok": true}}')
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
+            url = "https://example.it/shared"
+            j1 = await http.get_json(url, source="test", cache_ttl=60.0)
+            assert j1 == {"items": [1, 2], "meta": {"ok": True}}
+            # Mutate returned dict and nested list/dict
+            j1["items"].append(999)
+            j1["meta"]["ok"] = False
+            j1["injected"] = "poison"
+
+            # Second hit returns fresh decoded copy unaffected by caller mutation
+            j2 = await http.get_json(url, source="test", cache_ttl=60.0)
+            assert j2 == {"items": [1, 2], "meta": {"ok": True}}
+            assert calls[0] == 1
+
+            # Calling get_text on the exact same URL must not collide with get_json cache entry
+            t1 = await http.get_text(url, source="test", cache_ttl=60.0)
+            assert isinstance(t1, str)
+            assert t1 == '{"items": [1, 2], "meta": {"ok": true}}'
+            assert calls[0] == 2
+
+            # Both caches remain independently usable
+            t2 = await http.get_text(url, source="test", cache_ttl=60.0)
+            j3 = await http.get_json(url, source="test", cache_ttl=60.0)
+            assert t2 == t1
+            assert j3 == {"items": [1, 2], "meta": {"ok": True}}
+            assert calls[0] == 2
+
+    @pytest.mark.parametrize("status_code", [204, 206])
+    async def test_http_204_and_206_rejected_across_methods(self, tmp_path: Path, status_code: int) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/created":
+                return httpx.Response(201, json={"created": True})
+            return httpx.Response(status_code, content=b"" if status_code == 204 else b"partial")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
+
+            with pytest.raises(UpstreamError) as j_exc:
+                await http.get_json("https://example.it/res", source="test")
+            assert j_exc.value.status_code == status_code
+
+            with pytest.raises(UpstreamError) as t_exc:
+                await http.get_text("https://example.it/res", source="test")
+            assert t_exc.value.status_code == status_code
+
+            dest = tmp_path / "dl" / f"status_{status_code}.zip"
+            with pytest.raises(UpstreamError) as s_exc:
+                await http.stream_to_file("https://example.it/res", dest, source="gtfs")
+            assert s_exc.value.status_code == status_code
+            assert not dest.exists()
+
+            with pytest.raises(UpstreamError) as p_exc:
+                await http.post_json("https://example.it/res", source="test", json_body={"a": 1})
+            assert p_exc.value.status_code == status_code
+
+            # post_json still accepts HTTP 201 Created
+            created = await http.post_json("https://example.it/created", source="test", json_body={"a": 1})
+            assert created == {"created": True}
+
+    @pytest.mark.parametrize("bad_max_bytes", [0, -5, False, True, 1.5])
+    async def test_invalid_max_bytes_raises_value_error(self, tmp_path: Path, bad_max_bytes: Any) -> None:
+        calls = [0]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls[0] += 1
+            return httpx.Response(200, json={"ok": True})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
+
+            with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+                await http.get_json("https://example.it/a", source="test", max_bytes=bad_max_bytes)
+            with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+                await http.post_json("https://example.it/a", source="test", max_bytes=bad_max_bytes)
+            with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+                await http.get_text("https://example.it/a", source="test", max_bytes=bad_max_bytes)
+            with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+                await http.stream_to_file(
+                    "https://example.it/a",
+                    tmp_path / "dl" / "bad.zip",
+                    source="gtfs",
+                    max_bytes=bad_max_bytes,
+                )
+            assert calls[0] == 0
+
+            # Direct _read_bounded_bytes validation also rejects invalid max_bytes and closes response
+            resp = httpx.Response(200, content=b"ok", request=httpx.Request("GET", "https://example.it/a"))
+            with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+                await http._read_bounded_bytes(resp, source="test", max_bytes=bad_max_bytes)
+            assert resp.is_closed
+
+    async def test_deeply_nested_json_recursion_error_becomes_upstream_error(self, tmp_path: Path) -> None:
+        deep = b"[" * 20_000 + b"]" * 20_000
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=deep)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
+            with pytest.raises(UpstreamError, match="Failed to decode JSON"):
+                await http.get_json("https://example.it/deep", source="test")
+            with pytest.raises(UpstreamError, match="Failed to decode JSON"):
+                await http.post_json("https://example.it/deep", source="test", json_body={})
+
+    async def test_stream_errors_mid_stream_and_multichunk_flush(self, tmp_path: Path) -> None:
+        class _FailingStream(httpx.AsyncByteStream):
+            def __init__(self, exc: BaseException) -> None:
+                self._exc = exc
+
+            async def __aiter__(self):
+                yield b"partial"
+                raise self._exc
+
+        class _ChunkStream(httpx.AsyncByteStream):
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = chunks
+
+            async def __aiter__(self):
+                for chunk in self._chunks:
+                    yield chunk
+
+        big_chunks = [b"A" * 150_000, b"B" * 150_000, b"C" * 10_000]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/read-timeout":
+                return httpx.Response(200, stream=_FailingStream(httpx.ReadTimeout("read timed out")))
+            if path == "/read-http-err":
+                return httpx.Response(200, stream=_FailingStream(httpx.RemoteProtocolError("broken pipe")))
+            if path == "/read-stream-err":
+                return httpx.Response(200, stream=_FailingStream(httpx.StreamClosed()))
+            if path == "/big":
+                return httpx.Response(200, stream=_ChunkStream(big_chunks))
+            if path == "/bad-charset":
+                return httpx.Response(
+                    200,
+                    content=b"\xef\xbb\xbfCiao Milano",
+                    headers={"Content-Type": "text/plain; charset=nonexistent-encoding-xyz"},
+                )
+            if path == "/post-fail":
+                return httpx.Response(503, content=b"unavailable")
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
+
+            # Mid-stream TimeoutException / HTTPError / StreamError in _read_bounded_bytes
+            with pytest.raises(UpstreamError) as to_exc:
+                await http.get_text("https://example.it/read-timeout", source="test")
+            assert to_exc.value.hint is not None
+            assert "TPL_LOMBARDIA_HTTP_TIMEOUT" in to_exc.value.hint
+
+            with pytest.raises(UpstreamError, match="Error reading response"):
+                await http.get_text("https://example.it/read-http-err", source="test")
+
+            with pytest.raises(UpstreamError, match="Error reading response"):
+                await http.get_json("https://example.it/read-stream-err", source="test")
+
+            # Mid-stream HTTPError & StreamError in stream_to_file clean up partial file
+            dest_http_err = tmp_path / "dl" / "http_err.zip"
+            with pytest.raises(UpstreamError, match="HTTP error streaming download"):
+                await http.stream_to_file("https://example.it/read-http-err", dest_http_err, source="gtfs")
+            assert not dest_http_err.exists()
+
+            dest_stream_err = tmp_path / "dl" / "stream_err.zip"
+            with pytest.raises(UpstreamError, match="HTTP error streaming download"):
+                await http.stream_to_file("https://example.it/read-stream-err", dest_stream_err, source="gtfs")
+            assert not dest_stream_err.exists()
+
+            # Multi-chunk _STREAM_BUFFER_BYTES (>256 KB) flush in stream_to_file
+            dest_big = tmp_path / "dl" / "big.zip"
+            meta = await http.stream_to_file("https://example.it/big", dest_big, source="gtfs")
+            expected = b"".join(big_chunks)
+            assert meta["status_code"] == 200
+            assert meta["bytes_written"] == len(expected)
+            assert dest_big.read_bytes() == expected
+
+            # Unknown charset LookupError fallback to utf-8-sig in get_text
+            text = await http.get_text("https://example.it/bad-charset", source="test")
+            assert text == "Ciao Milano"
+
+            # post_json non-2xx error
+            with pytest.raises(UpstreamError) as post_exc:
+                await http.post_json("https://example.it/post-fail", source="test", json_body={"x": 1})
+            assert post_exc.value.status_code == 503

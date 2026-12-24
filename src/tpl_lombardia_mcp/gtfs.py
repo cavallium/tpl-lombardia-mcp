@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 import zipfile
 import zlib
-from collections.abc import Generator, Iterator
+from collections.abc import AsyncGenerator, Generator, Iterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -31,9 +31,27 @@ from ._utils import (
 from .config import GTFS_FEEDS, ROME_TZ, GtfsFeedSpec
 from .http_client import HttpClient, UpstreamError, fold_text, haversine_km, rome_now
 
+_fcntl: Any
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
+
 _SCHEMA_VERSION = "2"
 _SQLITE_INT64_MIN = -(1 << 63)
 _SQLITE_INT64_MAX = (1 << 63) - 1
+
+_STOPS_SELECT = (
+    "SELECT stop_id, stop_code, stop_name, stop_name_folded, "
+    "stop_lat, stop_lon, location_type, parent_station, platform_code "
+    "FROM stops"
+)
+_STOPS_ORDER_BY = (
+    "ORDER BY "
+    "CASE WHEN COALESCE(location_type, 0) = 1 THEN 0 "
+    "WHEN COALESCE(location_type, 0) = 0 THEN 1 ELSE 2 END ASC, "
+    "(parent_station = '' OR parent_station IS NULL) DESC, stop_id ASC"
+)
 
 WHITELISTED_FILES: frozenset[str] = frozenset(
     {
@@ -279,6 +297,91 @@ def _unlink_quietly(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def _meta_sidecar_path(db_path: Path) -> Path:
+    return db_path.with_name(f"{db_path.name}.meta.json")
+
+
+def _lock_path(db_path: Path) -> Path:
+    return db_path.with_name(f"{db_path.name}.lock")
+
+
+def _acquire_file_lock(lock_path: Path) -> io.BufferedRandom:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+    except Exception:
+        with contextlib.suppress(OSError):
+            fh.close()
+        raise
+    return fh
+
+
+def _release_file_lock(fh: io.BufferedRandom | None) -> None:
+    if fh is None:
+        return
+    try:
+        if _fcntl is not None:
+            with contextlib.suppress(OSError):
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            fh.close()
+
+
+def _compute_ephemeris_window(
+    target_date: date,
+    now: datetime,
+    start_time: str | None,
+    end_time: str | None,
+) -> tuple[datetime, datetime, str, str, bool]:
+    """Compute UTC window bounds and display metadata honoring DST transitions and fold."""
+    parsed_start = parse_time_hms(start_time, allow_2400=True)
+    if parsed_start is not None:
+        start_sec = parsed_start[0] * 3600 + parsed_start[1] * 60 + parsed_start[2]
+        start_fold = 0
+    else:
+        start_sec = now.hour * 3600 + now.minute * 60
+        start_fold = now.fold if target_date == now.date() else 0
+
+    win_start_utc = _wall_time_utc(target_date, start_sec, fold=start_fold)
+    start_hhmm = _format_hhmm(start_sec)
+
+    parsed_end = parse_time_hms(end_time, allow_2400=True)
+    if parsed_end is not None:
+        end_sec = parsed_end[0] * 3600 + parsed_end[1] * 60 + parsed_end[2]
+        cross_midnight = end_sec < start_sec
+        end_base_date = (target_date + timedelta(days=1)) if cross_midnight else target_date
+        win_end_utc = _wall_time_utc(end_base_date, end_sec, fold=1)
+        end_hhmm = _format_hhmm(end_sec)
+    else:
+        win_end_utc = win_start_utc + timedelta(hours=2)
+        win_end_rome = win_end_utc.astimezone(ROME_TZ)
+        cross_midnight = win_end_rome.date() > target_date
+        end_hhmm = f"{win_end_rome.hour:02d}:{win_end_rome.minute:02d}"
+
+    return win_start_utc, win_end_utc, start_hhmm, end_hhmm, cross_midnight
+
+
+def _compute_service_slices(
+    target_date: date,
+    win_start_utc: datetime,
+    win_end_utc: datetime,
+) -> list[tuple[date, int, int]]:
+    """Compute DST-aware (service_date, min_sec, max_sec) slices overlapping [win_start_utc, win_end_utc]."""
+    d_prev = target_date - timedelta(days=1)
+    d_next = target_date + timedelta(days=1)
+    slices: list[tuple[date, int, int]] = []
+    for svc_date in (d_prev, target_date, d_next):
+        anchor = _service_day_anchor_utc(svc_date)
+        min_sec = max(0, math.ceil((win_start_utc - anchor).total_seconds()))
+        max_sec = math.floor((win_end_utc - anchor).total_seconds())
+        if max_sec >= min_sec:
+            slices.append((svc_date, min_sec, max_sec))
+    return slices
+
+
 class _BoundedZipMemberStream(io.RawIOBase):
     """Stream wrapper enforcing strict per-member and total decompressed byte limits."""
 
@@ -328,7 +431,7 @@ class _BoundedZipMemberStream(io.RawIOBase):
 
 def _select_whitelisted_members(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
     """Select whitelisted GTFS .txt members from a ZIP archive, ignoring shapes.txt and unsafe paths."""
-    selected: dict[str, tuple[int, zipfile.ZipInfo]] = {}
+    selected: dict[str, tuple[tuple[int, int], zipfile.ZipInfo]] = {}
     for info in zf.infolist():
         if info.is_dir():
             continue
@@ -338,17 +441,20 @@ def _select_whitelisted_members(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInf
         parts = tuple(p for p in PurePosixPath(raw_name).parts if p not in ("", "."))
         if not parts or any(p == ".." for p in parts):
             continue
-        if parts[0] == "__MACOSX" or parts[-1].startswith("._"):
+        if parts[0].upper() == "__MACOSX" or parts[-1].startswith("._"):
             continue
         # Only accept root-level files (depth 1) or single-subdirectory packaged files (depth 2)
         if len(parts) > 2:
             continue
-        basename = parts[-1]
+        raw_basename = parts[-1]
+        basename = raw_basename.lower()
         if basename not in WHITELISTED_FILES:
             continue
+        # Prefer shallower depth first, then exact lowercase filename
+        rank = (len(parts), 0 if raw_basename == basename else 1)
         existing = selected.get(basename)
-        if existing is None or len(parts) < existing[0]:
-            selected[basename] = (len(parts), info)
+        if existing is None or rank < existing[0]:
+            selected[basename] = (rank, info)
     return {name: pair[1] for name, pair in selected.items()}
 
 
@@ -804,6 +910,19 @@ class GtfsEngine:
             raise ValueError(f"Unknown GTFS feed_id: {feed_id!r}. Available GTFS feeds: {available}.")
         return spec
 
+    @staticmethod
+    def _read_meta_sidecar(db_path: Path) -> dict[str, str] | None:
+        sidecar_path = _meta_sidecar_path(db_path)
+        try:
+            if not sidecar_path.exists():
+                return None
+            raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
     def _read_meta(self, db_path: Path) -> dict[str, str] | None:
         try:
             if not db_path.exists():
@@ -815,12 +934,27 @@ class GtfsEngine:
             rows = conn.execute("SELECT key, value FROM meta").fetchall()
             if not rows:
                 return None
-            return {str(k): ("" if v is None else str(v)) for k, v in rows}
+            db_meta = {str(k): ("" if v is None else str(v)) for k, v in rows}
         except (sqlite3.Error, OSError):
             return None
         finally:
             with contextlib.suppress(sqlite3.Error):
                 conn.close()
+
+        sidecar = self._read_meta_sidecar(db_path)
+        db_downloaded_at = db_meta.get("downloaded_at")
+        db_schema_version = db_meta.get("schema_version")
+        if (
+            sidecar is not None
+            and db_downloaded_at is not None
+            and db_schema_version is not None
+            and sidecar.get("downloaded_at") == db_downloaded_at
+            and sidecar.get("schema_version") == db_schema_version
+        ):
+            for key in ("checked_at", "etag", "last_modified"):
+                if key in sidecar:
+                    db_meta[key] = sidecar[key]
+        return db_meta
 
     def _is_fresh(self, meta: dict[str, str]) -> bool:
         if meta.get("schema_version") != _SCHEMA_VERSION:
@@ -867,34 +1001,63 @@ class GtfsEngine:
             statuses.append(self._format_feed_status(spec, meta))
         return statuses
 
-    def _touch_checked_at(
+    @staticmethod
+    def _write_meta_sidecar(db_path: Path, meta: dict[str, str], *, source: str = "gtfs") -> Path:
+        sidecar_path = _meta_sidecar_path(db_path)
+        tmp_path = db_path.parent / f"{db_path.name}.{os.getpid()}.{uuid.uuid4().hex}.meta.tmp"
+        payload = {
+            "checked_at": meta.get("checked_at", ""),
+            "etag": meta.get("etag", ""),
+            "last_modified": meta.get("last_modified", ""),
+            "downloaded_at": meta.get("downloaded_at", ""),
+            "schema_version": meta.get("schema_version", ""),
+        }
+        try:
+            sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, sidecar_path)
+            return sidecar_path
+        except OSError as exc:
+            raise UpstreamError(
+                source=source,
+                message=f"Failed to update local GTFS metadata sidecar ({sidecar_path.name}): {exc}",
+            ) from exc
+        finally:
+            _unlink_quietly(tmp_path)
+
+    def _record_not_modified(
         self,
         db_path: Path,
+        base_meta: dict[str, str],
         etag: str | None,
         last_modified: str | None,
     ) -> dict[str, str]:
-        now_iso = datetime.now(UTC).isoformat()
-        conn: sqlite3.Connection | None = None
+        updated = dict(base_meta)
+        updated["checked_at"] = datetime.now(UTC).isoformat()
+        if etag:
+            updated["etag"] = etag
+        if last_modified:
+            updated["last_modified"] = last_modified
+        self._write_meta_sidecar(db_path, updated)
+        return updated
+
+    @contextlib.asynccontextmanager
+    async def _feed_file_lock(self, db_path: Path, *, source: str) -> AsyncGenerator[None, None]:
+        lock_path = _lock_path(db_path)
         try:
-            conn = _open_sqlite(db_path, readonly=False)
-            updates: list[tuple[str, str]] = [("checked_at", now_iso)]
-            if etag:
-                updates.append(("etag", etag))
-            if last_modified:
-                updates.append(("last_modified", last_modified))
-            conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", updates)
-            conn.commit()
-            rows = conn.execute("SELECT key, value FROM meta").fetchall()
-            return {str(k): ("" if v is None else str(v)) for k, v in rows}
-        except sqlite3.Error as exc:
+            fh = await asyncio.to_thread(_acquire_file_lock, lock_path)
+        except OSError as exc:
             raise UpstreamError(
-                source="gtfs",
-                message=f"Failed to update local GTFS SQLite cache ({db_path.name}): {exc}",
+                source=source,
+                message=f"Failed to acquire GTFS cache lock ({lock_path.name}): {exc}",
             ) from exc
+        try:
+            yield
         finally:
-            if conn is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.close()
+            _release_file_lock(fh)
 
     def _build_sqlite_from_zip(
         self,
@@ -1023,6 +1186,7 @@ class GtfsEngine:
                 conn = None
 
             os.replace(tmp_db_path, final_db_path)
+            self._write_meta_sidecar(final_db_path, meta_dict, source=source)
             return meta_dict
         except UpstreamError:
             raise
@@ -1053,6 +1217,7 @@ class GtfsEngine:
         if spec.requires_busone:
             busone_hdrs = self.http.busone_headers()
 
+        source = f"gtfs:{spec.feed_id}"
         db_path = self._db_path(spec.feed_id)
         async with self._get_lock(spec.feed_id):
             existing_meta = await asyncio.to_thread(self._read_meta, db_path)
@@ -1064,51 +1229,64 @@ class GtfsEngine:
             if compatible_meta is not None and not refresh and self._is_fresh(compatible_meta):
                 return self._format_feed_status(spec, compatible_meta)
 
-            req_headers = dict(busone_hdrs)
-            if compatible_meta is not None:
-                if compatible_meta.get("etag"):
-                    req_headers["If-None-Match"] = compatible_meta["etag"]
-                if compatible_meta.get("last_modified"):
-                    req_headers["If-Modified-Since"] = compatible_meta["last_modified"]
-
             tmp_zip = self.http.config.cache_dir / f"{spec.feed_id}.{os.getpid()}.{uuid.uuid4().hex}.zip.tmp"
             try:
-                try:
-                    dl = await self.http.stream_to_file(
-                        spec.url,
-                        tmp_zip,
-                        source=f"gtfs:{spec.feed_id}",
-                        headers=req_headers or None,
-                        max_bytes=self.MAX_COMPRESSED_BYTES,
+                async with self._feed_file_lock(db_path, source=source):
+                    existing_meta = await asyncio.to_thread(self._read_meta, db_path)
+                    compatible_meta = (
+                        existing_meta
+                        if existing_meta is not None and existing_meta.get("schema_version") == _SCHEMA_VERSION
+                        else None
                     )
-                except OSError as exc:
-                    raise UpstreamError(
-                        source=f"gtfs:{spec.feed_id}",
-                        message=f"Failed writing GTFS cache for {spec.feed_id!r}: {exc}",
-                    ) from exc
-                if dl["status_code"] == 304:
-                    if compatible_meta is None:
-                        raise UpstreamError(
-                            source=f"gtfs:{spec.feed_id}",
-                            message=("Upstream returned HTTP 304 Not Modified without a compatible local cached DB."),
-                            status_code=304,
-                        )
-                    updated_meta = await asyncio.to_thread(
-                        self._touch_checked_at,
-                        db_path,
-                        dl.get("etag"),
-                        dl.get("last_modified"),
-                    )
-                    return self._format_feed_status(spec, updated_meta)
+                    if compatible_meta is not None and not refresh and self._is_fresh(compatible_meta):
+                        return self._format_feed_status(spec, compatible_meta)
 
-                built_meta = await asyncio.to_thread(
-                    self._build_sqlite_from_zip,
-                    spec.feed_id,
-                    tmp_zip,
-                    db_path,
-                    dl,
-                )
-                return self._format_feed_status(spec, built_meta)
+                    req_headers = dict(busone_hdrs)
+                    if compatible_meta is not None:
+                        if compatible_meta.get("etag"):
+                            req_headers["If-None-Match"] = compatible_meta["etag"]
+                        if compatible_meta.get("last_modified"):
+                            req_headers["If-Modified-Since"] = compatible_meta["last_modified"]
+
+                    try:
+                        dl = await self.http.stream_to_file(
+                            spec.url,
+                            tmp_zip,
+                            source=source,
+                            headers=req_headers or None,
+                            max_bytes=self.MAX_COMPRESSED_BYTES,
+                        )
+                    except OSError as exc:
+                        raise UpstreamError(
+                            source=source,
+                            message=f"Failed writing GTFS cache for {spec.feed_id!r}: {exc}",
+                        ) from exc
+                    if dl["status_code"] == 304:
+                        if compatible_meta is None:
+                            raise UpstreamError(
+                                source=source,
+                                message=(
+                                    "Upstream returned HTTP 304 Not Modified without a compatible local cached DB."
+                                ),
+                                status_code=304,
+                            )
+                        updated_meta = await asyncio.to_thread(
+                            self._record_not_modified,
+                            db_path,
+                            compatible_meta,
+                            dl.get("etag"),
+                            dl.get("last_modified"),
+                        )
+                        return self._format_feed_status(spec, updated_meta)
+
+                    built_meta = await asyncio.to_thread(
+                        self._build_sqlite_from_zip,
+                        spec.feed_id,
+                        tmp_zip,
+                        db_path,
+                        dl,
+                    )
+                    return self._format_feed_status(spec, built_meta)
             except UpstreamError as exc:
                 if compatible_meta is not None and not refresh:
                     fallback = self._format_feed_status(spec, compatible_meta)
@@ -1120,6 +1298,149 @@ class GtfsEngine:
                 raise
             finally:
                 await asyncio.to_thread(_unlink_quietly, tmp_zip)
+
+    @staticmethod
+    def _search_stops_sync(
+        conn: sqlite3.Connection,
+        q_raw: str,
+        q_folded: str,
+        lat: float | None,
+        lon: float | None,
+        radius_km: float,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        sql = f"{_STOPS_SELECT} WHERE 1=1"
+        params: list[Any] = []
+        if q_folded:
+            like_pat = f"%{_escape_like(q_folded)}%"
+            sql += " AND (stop_name_folded LIKE ? ESCAPE '\\' OR stop_id = ? OR LOWER(stop_code) = LOWER(?))"
+            params.extend([like_pat, q_raw, q_raw])
+
+        if lat is not None and lon is not None:
+            lat_delta = radius_km / 110.574
+            cos_lat = max(0.01, math.cos(math.radians(lat)))
+            lon_delta = radius_km / (111.320 * cos_lat)
+            sql += (
+                " AND stop_lat IS NOT NULL AND stop_lon IS NOT NULL "
+                "AND stop_lat BETWEEN ? AND ? AND stop_lon BETWEEN ? AND ?"
+            )
+            params.extend([lat - lat_delta, lat + lat_delta, lon - lon_delta, lon + lon_delta])
+
+        rows = conn.execute(sql, params).fetchall()
+        scored: list[tuple[Any, dict[str, Any]]] = []
+        q_lower = q_raw.lower()
+        for row in rows:
+            dist: float | None = None
+            if lat is not None and lon is not None:
+                s_lat = row["stop_lat"]
+                s_lon = row["stop_lon"]
+                if s_lat is None or s_lon is None:
+                    continue
+                dist = haversine_km(lat, lon, float(s_lat), float(s_lon))
+                if dist > radius_km:
+                    continue
+
+            item: dict[str, Any] = {
+                "stop_id": row["stop_id"],
+                "stop_name": row["stop_name"],
+                "lat": row["stop_lat"],
+                "lon": row["stop_lon"],
+                "location_type": row["location_type"],
+            }
+            if row["stop_code"]:
+                item["stop_code"] = row["stop_code"]
+            if row["parent_station"]:
+                item["parent_station"] = row["parent_station"]
+            if row["platform_code"]:
+                item["platform_code"] = row["platform_code"]
+            if dist is not None:
+                item["distance_km"] = round(dist, 3)
+
+            lt_rank = _location_type_rank(row["location_type"])
+            if dist is not None:
+                sort_key: Any = (dist, lt_rank, row["stop_name"])
+            elif q_folded:
+                exact_id = 0 if row["stop_id"] == q_raw else 1
+                exact_code = 0 if row["stop_code"] and row["stop_code"].lower() == q_lower else 1
+                exact_name = 0 if row["stop_name_folded"] == q_folded else 1
+                prefix_match = 0 if row["stop_name_folded"].startswith(q_folded) else 1
+                sort_key = (
+                    exact_id,
+                    exact_code,
+                    exact_name,
+                    lt_rank,
+                    prefix_match,
+                    len(row["stop_name"]),
+                    row["stop_id"],
+                )
+            else:
+                sort_key = (lt_rank, row["stop_name"], row["stop_id"])
+            scored.append((sort_key, item))
+
+        scored.sort(key=lambda pair: pair[0])
+        return [item for _, item in scored[:limit]]
+
+    @staticmethod
+    def _search_routes_sync(
+        conn: sqlite3.Connection,
+        q_raw: str,
+        q_folded: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT route_id, route_id_folded, agency_id, route_short_name, "
+            "route_short_name_folded, route_long_name, route_long_name_folded, "
+            "route_type "
+            "FROM routes WHERE 1=1"
+        )
+        params: list[Any] = []
+        if q_folded:
+            like_pat = f"%{_escape_like(q_folded)}%"
+            sql += (
+                " AND (route_short_name_folded LIKE ? ESCAPE '\\' "
+                "OR route_long_name_folded LIKE ? ESCAPE '\\' "
+                "OR route_id_folded = ? "
+                "OR route_id = ?)"
+            )
+            params.extend([like_pat, like_pat, q_folded, q_raw])
+
+        rows = conn.execute(sql, params).fetchall()
+        scored_routes: list[tuple[Any, dict[str, Any]]] = []
+        for row in rows:
+            r_type = row["route_type"]
+            item: dict[str, Any] = {
+                "route_id": row["route_id"],
+                "route_short_name": row["route_short_name"],
+                "route_long_name": row["route_long_name"],
+                "route_type": r_type,
+                "route_type_label": route_type_label(r_type),
+            }
+            if row["agency_id"]:
+                item["agency_id"] = row["agency_id"]
+            if q_folded:
+                exact_short_or_id = (
+                    0 if (row["route_short_name_folded"] == q_folded or row["route_id_folded"] == q_folded) else 1
+                )
+                prefix_short = (
+                    0
+                    if (
+                        row["route_short_name_folded"].startswith(q_folded)
+                        or row["route_id_folded"].startswith(q_folded)
+                    )
+                    else 1
+                )
+                sort_key: Any = (
+                    exact_short_or_id,
+                    prefix_short,
+                    row["route_short_name"],
+                    row["route_long_name"],
+                )
+            else:
+                sort_key = (row["route_short_name"], row["route_long_name"], row["route_id"])
+            scored_routes.append((sort_key, item))
+
+        scored_routes.sort(key=lambda pair: pair[0])
+        return [item for _, item in scored_routes[:limit]]
 
     def _search_sync(
         self,
@@ -1139,139 +1460,10 @@ class GtfsEngine:
             q_folded = fold_text(q_raw) if q_raw else ""
             if q_raw and not q_folded:
                 return []
-
             if kind == "stops":
-                sql = (
-                    "SELECT stop_id, stop_code, stop_name, stop_name_folded, "
-                    "stop_lat, stop_lon, location_type, parent_station, platform_code "
-                    "FROM stops WHERE 1=1"
-                )
-                params: list[Any] = []
-                if q_folded:
-                    like_pat = f"%{_escape_like(q_folded)}%"
-                    sql += " AND (stop_name_folded LIKE ? ESCAPE '\\' OR stop_id = ? OR LOWER(stop_code) = LOWER(?))"
-                    params.extend([like_pat, q_raw, q_raw])
-
-                if lat is not None and lon is not None:
-                    lat_delta = radius_km / 110.574
-                    cos_lat = max(0.01, math.cos(math.radians(lat)))
-                    lon_delta = radius_km / (111.320 * cos_lat)
-                    sql += (
-                        " AND stop_lat IS NOT NULL AND stop_lon IS NOT NULL "
-                        "AND stop_lat BETWEEN ? AND ? AND stop_lon BETWEEN ? AND ?"
-                    )
-                    params.extend([lat - lat_delta, lat + lat_delta, lon - lon_delta, lon + lon_delta])
-
-                rows = conn.execute(sql, params).fetchall()
-                scored: list[tuple[Any, dict[str, Any]]] = []
-                q_lower = q_raw.lower()
-                for row in rows:
-                    dist: float | None = None
-                    if lat is not None and lon is not None:
-                        s_lat = row["stop_lat"]
-                        s_lon = row["stop_lon"]
-                        if s_lat is None or s_lon is None:
-                            continue
-                        dist = haversine_km(lat, lon, float(s_lat), float(s_lon))
-                        if dist > radius_km:
-                            continue
-
-                    item: dict[str, Any] = {
-                        "stop_id": row["stop_id"],
-                        "stop_name": row["stop_name"],
-                        "lat": row["stop_lat"],
-                        "lon": row["stop_lon"],
-                        "location_type": row["location_type"],
-                    }
-                    if row["stop_code"]:
-                        item["stop_code"] = row["stop_code"]
-                    if row["parent_station"]:
-                        item["parent_station"] = row["parent_station"]
-                    if row["platform_code"]:
-                        item["platform_code"] = row["platform_code"]
-                    if dist is not None:
-                        item["distance_km"] = round(dist, 3)
-
-                    lt_rank = _location_type_rank(row["location_type"])
-                    if dist is not None:
-                        sort_key: Any = (dist, lt_rank, row["stop_name"])
-                    elif q_folded:
-                        exact_id = 0 if row["stop_id"] == q_raw else 1
-                        exact_code = 0 if row["stop_code"] and row["stop_code"].lower() == q_lower else 1
-                        exact_name = 0 if row["stop_name_folded"] == q_folded else 1
-                        prefix_match = 0 if row["stop_name_folded"].startswith(q_folded) else 1
-                        sort_key = (
-                            exact_id,
-                            exact_code,
-                            exact_name,
-                            lt_rank,
-                            prefix_match,
-                            len(row["stop_name"]),
-                            row["stop_id"],
-                        )
-                    else:
-                        sort_key = (lt_rank, row["stop_name"], row["stop_id"])
-                    scored.append((sort_key, item))
-
-                scored.sort(key=lambda pair: pair[0])
-                return [item for _, item in scored[:limit]]
-
-            # kind == "routes"
-            sql = (
-                "SELECT route_id, route_id_folded, agency_id, route_short_name, "
-                "route_short_name_folded, route_long_name, route_long_name_folded, "
-                "route_type, route_color "
-                "FROM routes WHERE 1=1"
-            )
-            params = []
-            if q_folded:
-                like_pat = f"%{_escape_like(q_folded)}%"
-                sql += (
-                    " AND (route_short_name_folded LIKE ? ESCAPE '\\' "
-                    "OR route_long_name_folded LIKE ? ESCAPE '\\' "
-                    "OR route_id_folded = ? "
-                    "OR route_id = ?)"
-                )
-                params.extend([like_pat, like_pat, q_folded, q_raw])
-
-            rows = conn.execute(sql, params).fetchall()
-            scored_routes: list[tuple[Any, dict[str, Any]]] = []
-            for row in rows:
-                r_type = row["route_type"]
-                item = {
-                    "route_id": row["route_id"],
-                    "route_short_name": row["route_short_name"],
-                    "route_long_name": row["route_long_name"],
-                    "route_type": r_type,
-                    "route_type_label": route_type_label(r_type),
-                }
-                if row["agency_id"]:
-                    item["agency_id"] = row["agency_id"]
-                if q_folded:
-                    exact_short_or_id = (
-                        0 if (row["route_short_name_folded"] == q_folded or row["route_id_folded"] == q_folded) else 1
-                    )
-                    prefix_short = (
-                        0
-                        if (
-                            row["route_short_name_folded"].startswith(q_folded)
-                            or row["route_id_folded"].startswith(q_folded)
-                        )
-                        else 1
-                    )
-                    sort_key = (
-                        exact_short_or_id,
-                        prefix_short,
-                        row["route_short_name"],
-                        row["route_long_name"],
-                    )
-                else:
-                    sort_key = (row["route_short_name"], row["route_long_name"], row["route_id"])
-                scored_routes.append((sort_key, item))
-
-            scored_routes.sort(key=lambda pair: pair[0])
-            return [item for _, item in scored_routes[:limit]]
-        except sqlite3.Error as exc:
+                return self._search_stops_sync(conn, q_raw, q_folded, lat, lon, radius_km, limit)
+            return self._search_routes_sync(conn, q_raw, q_folded, limit)
+        except (sqlite3.Error, OSError) as exc:
             raise UpstreamError(
                 source="gtfs",
                 message=f"Failed to query local GTFS SQLite cache ({db_path.name}): {exc}",
@@ -1290,7 +1482,7 @@ class GtfsEngine:
         query: str | None = None,
         lat: float | None = None,
         lon: float | None = None,
-        radius_km: float = 1.0,
+        radius_km: float | None = None,
         limit: int = 20,
         refresh: bool = False,
     ) -> dict[str, Any]:
@@ -1298,10 +1490,15 @@ class GtfsEngine:
         norm_kind = (clean_str(kind) or "").lower()
         if norm_kind not in ("stops", "routes"):
             raise ValueError(f"Invalid search kind {kind!r}. Expected 'stops' or 'routes'.")
+        if query is not None and not isinstance(query, str):
+            raise ValueError(f"query must be a string or None, got {query!r}.")
         coords = validate_coords(lat, lon, required=False)
-        validated_radius = validate_radius_km(radius_km, allow_zero=False)
-        if validated_radius is None:
-            raise ValueError("radius_km must be > 0, got None.")
+        valid_radius = validate_radius_km(radius_km, allow_zero=False)
+        if norm_kind == "routes" and (coords is not None or valid_radius is not None):
+            raise ValueError("lat/lon/radius_km proximity filtering applies only when kind='stops'.")
+        if norm_kind == "stops" and valid_radius is not None and coords is None:
+            raise ValueError("radius_km requires both lat and lon to be provided.")
+        effective_radius_km = valid_radius if valid_radius is not None else 1.0
         capped_limit = clamp_limit(limit, default=20, max_limit=100)
 
         spec = self._get_spec(feed_id)
@@ -1316,7 +1513,7 @@ class GtfsEngine:
             query,
             v_lat,
             v_lon,
-            validated_radius,
+            effective_radius_km,
             capped_limit,
         )
         response: dict[str, Any] = {
@@ -1344,24 +1541,13 @@ class GtfsEngine:
         folded = fold_text(raw)
 
         # 1. Exact stop_id match
-        row = conn.execute(
-            "SELECT stop_id, stop_code, stop_name, stop_name_folded, "
-            "stop_lat, stop_lon, location_type, parent_station, platform_code "
-            "FROM stops WHERE stop_id = ?",
-            (raw,),
-        ).fetchone()
+        row = conn.execute(f"{_STOPS_SELECT} WHERE stop_id = ?", (raw,)).fetchone()
         if row is not None:
             return row, []
 
         # 2. Exact case-insensitive stop_code match
         code_rows = conn.execute(
-            "SELECT stop_id, stop_code, stop_name, stop_name_folded, "
-            "stop_lat, stop_lon, location_type, parent_station, platform_code "
-            "FROM stops WHERE stop_code != '' AND LOWER(stop_code) = LOWER(?) "
-            "ORDER BY "
-            "CASE WHEN COALESCE(location_type, 0) = 1 THEN 0 "
-            "WHEN COALESCE(location_type, 0) = 0 THEN 1 ELSE 2 END ASC, "
-            "(parent_station = '' OR parent_station IS NULL) DESC, stop_id ASC",
+            f"{_STOPS_SELECT} WHERE stop_code != '' AND LOWER(stop_code) = LOWER(?) {_STOPS_ORDER_BY}",
             (raw,),
         ).fetchall()
         if code_rows:
@@ -1378,13 +1564,7 @@ class GtfsEngine:
 
         # 3. Exact case-insensitive / accent-folded stop_name match (hub > stop/platform > entrance)
         exact_rows = conn.execute(
-            "SELECT stop_id, stop_code, stop_name, stop_name_folded, "
-            "stop_lat, stop_lon, location_type, parent_station, platform_code "
-            "FROM stops WHERE stop_name_folded = ? "
-            "ORDER BY "
-            "CASE WHEN COALESCE(location_type, 0) = 1 THEN 0 "
-            "WHEN COALESCE(location_type, 0) = 0 THEN 1 ELSE 2 END ASC, "
-            "(parent_station = '' OR parent_station IS NULL) DESC, stop_id ASC",
+            f"{_STOPS_SELECT} WHERE stop_name_folded = ? {_STOPS_ORDER_BY}",
             (folded,),
         ).fetchall()
         if exact_rows:
@@ -1395,9 +1575,7 @@ class GtfsEngine:
         # 4. Substring stop_name match (hub > stop/platform > entrance, then prefix match)
         like_pat = f"%{_escape_like(folded)}%"
         sub_rows = conn.execute(
-            "SELECT stop_id, stop_code, stop_name, stop_name_folded, "
-            "stop_lat, stop_lon, location_type, parent_station, platform_code "
-            "FROM stops WHERE stop_name_folded LIKE ? ESCAPE '\\'",
+            f"{_STOPS_SELECT} WHERE stop_name_folded LIKE ? ESCAPE '\\'",
             (like_pat,),
         ).fetchall()
         if sub_rows:
@@ -1464,13 +1642,112 @@ class GtfsEngine:
                 active.discard(service_id)
         return active
 
+    @staticmethod
+    def _build_ephemeris_query(
+        stop_ids: list[str],
+        min_sec: int,
+        max_sec: int,
+        *,
+        include_arrivals: bool,
+        route_filter_folded: str | None,
+    ) -> tuple[str, list[Any]]:
+        placeholders = ",".join("?" for _ in stop_ids)
+        sql = (
+            "SELECT st.trip_id, st.stop_sequence, st.stop_id, st.arrival_sec, "
+            "st.departure_sec, st.stop_headsign, st.pickup_type, "
+            "t.service_id, t.route_id, t.trip_headsign, t.trip_short_name, t.direction_id, "
+            "r.route_short_name, r.route_short_name_folded, r.route_long_name, r.route_type, "
+            "s.stop_name, s.platform_code "
+            "FROM stop_times st "
+            "JOIN trips t ON t.trip_id = st.trip_id "
+            "JOIN routes r ON r.route_id = t.route_id "
+            "JOIN stops s ON s.stop_id = st.stop_id "
+            f"WHERE st.stop_id IN ({placeholders}) "
+        )
+        params: list[Any] = [*stop_ids]
+        if include_arrivals:
+            sql += (
+                "AND ((st.departure_sec BETWEEN ? AND ?) "
+                "OR (st.departure_sec IS NULL AND st.arrival_sec BETWEEN ? AND ?))"
+            )
+            params.extend([min_sec, max_sec, min_sec, max_sec])
+        else:
+            sql += (
+                "AND st.departure_sec BETWEEN ? AND ? "
+                "AND COALESCE(st.pickup_type, 0) != 1 "
+                "AND NOT (t.stop_count > 1 AND t.max_stop_seq IS NOT NULL "
+                "AND st.stop_sequence = t.max_stop_seq)"
+            )
+            params.extend([min_sec, max_sec])
+        if route_filter_folded is not None:
+            sql += " AND (r.route_short_name_folded = ? OR r.route_id_folded = ?)"
+            params.extend([route_filter_folded, route_filter_folded])
+        return sql, params
+
+    @staticmethod
+    def _project_ephemeris_row(
+        row: sqlite3.Row,
+        svc_date: date,
+        svc_date_iso: str,
+        win_start_utc: datetime,
+        win_end_utc: datetime,
+    ) -> tuple[tuple[str, str, int, str, int], tuple[datetime, str, str, int, dict[str, Any]]] | None:
+        dep_sec_raw = row["departure_sec"]
+        arr_sec_raw = row["arrival_sec"]
+        if dep_sec_raw is not None:
+            event_sec = int(dep_sec_raw)
+        elif arr_sec_raw is not None:
+            event_sec = int(arr_sec_raw)
+        else:
+            return None
+
+        wall_dt = _wall_clock_dt(svc_date, event_sec)
+        wall_utc = wall_dt.astimezone(UTC)
+        if not (win_start_utc <= wall_utc <= win_end_utc):
+            return None
+
+        stop_seq = int(row["stop_sequence"])
+        dedup_key = (svc_date_iso, row["trip_id"], stop_seq, row["stop_id"], event_sec)
+        arr_wall_time = (
+            _wall_clock_dt(svc_date, int(arr_sec_raw)).strftime("%H:%M:%S") if arr_sec_raw is not None else None
+        )
+        headsign = row["stop_headsign"] or row["trip_headsign"] or ""
+        dep_item: dict[str, Any] = {
+            "departure_time": wall_dt.strftime("%H:%M:%S") if dep_sec_raw is not None else None,
+            "departure_datetime": wall_dt.isoformat() if dep_sec_raw is not None else None,
+            "gtfs_departure_time": format_gtfs_seconds(int(dep_sec_raw)) if dep_sec_raw is not None else None,
+            "arrival_time": arr_wall_time,
+            "service_date": svc_date_iso,
+            "route_id": row["route_id"],
+            "route_short_name": row["route_short_name"],
+            "route_long_name": row["route_long_name"],
+            "route_type": row["route_type"],
+            "route_type_label": route_type_label(row["route_type"]),
+            "trip_id": row["trip_id"],
+            "trip_headsign": headsign,
+            "direction_id": row["direction_id"],
+            "pickup_type": row["pickup_type"],
+            "stop_id": row["stop_id"],
+            "stop_name": row["stop_name"],
+            "stop_sequence": row["stop_sequence"],
+        }
+        if dep_sec_raw is None:
+            dep_item["arrival_datetime"] = wall_dt.isoformat()
+        if row["trip_short_name"]:
+            dep_item["trip_short_name"] = row["trip_short_name"]
+        if row["platform_code"]:
+            dep_item["platform_code"] = row["platform_code"]
+
+        sort_entry = (wall_utc, row["route_short_name"] or "", row["trip_id"], stop_seq, dep_item)
+        return dedup_key, sort_entry
+
     def _ephemeris_sync(
         self,
         db_path: Path,
         stop_query: str,
         target_date: date,
-        start_sec: int,
-        end_sec: int,
+        win_start_utc: datetime,
+        win_end_utc: datetime,
         route_short_name: str | None,
         limit: int,
         *,
@@ -1492,22 +1769,7 @@ class GtfsEngine:
                 ).fetchall()
             ]
             expanded_stop_ids = sorted({matched_id, *child_ids})
-
-            # Build DST-aware (service_date, min_dep_sec, max_dep_sec) slices from UTC wall-clock bounds
-            cross_midnight = end_sec < start_sec
-            d_prev = target_date - timedelta(days=1)
-            d_next = target_date + timedelta(days=1)
-            win_start_utc = _wall_time_utc(target_date, start_sec, fold=0)
-            end_base_date = d_next if cross_midnight else target_date
-            win_end_utc = _wall_time_utc(end_base_date, end_sec, fold=1)
-
-            slices: list[tuple[date, int, int]] = []
-            for svc_date in (d_prev, target_date, d_next):
-                anchor = _service_day_anchor_utc(svc_date)
-                min_sec = max(0, math.ceil((win_start_utc - anchor).total_seconds()))
-                max_sec = math.floor((win_end_utc - anchor).total_seconds())
-                if max_sec >= min_sec:
-                    slices.append((svc_date, min_sec, max_sec))
+            slices = _compute_service_slices(target_date, win_start_utc, win_end_utc)
 
             route_raw = clean_str(route_short_name)
             route_filter_folded = fold_text(route_raw) if route_raw is not None else None
@@ -1526,108 +1788,26 @@ class GtfsEngine:
                     # Chunk expanded_stop_ids to stay far below SQLite parameter limits
                     for i in range(0, len(expanded_stop_ids), 500):
                         chunk = expanded_stop_ids[i : i + 500]
-                        placeholders = ",".join("?" for _ in chunk)
-                        sql = (
-                            "SELECT st.trip_id, st.stop_sequence, st.stop_id, st.arrival_sec, "
-                            "st.departure_sec, st.stop_headsign, st.pickup_type, "
-                            "t.service_id, t.route_id, t.trip_headsign, t.trip_short_name, t.direction_id, "
-                            "r.route_short_name, r.route_short_name_folded, r.route_long_name, r.route_type, "
-                            "s.stop_name, s.platform_code "
-                            "FROM stop_times st "
-                            "JOIN trips t ON t.trip_id = st.trip_id "
-                            "JOIN routes r ON r.route_id = t.route_id "
-                            "JOIN stops s ON s.stop_id = st.stop_id "
-                            f"WHERE st.stop_id IN ({placeholders}) "
+                        sql, params = self._build_ephemeris_query(
+                            chunk,
+                            min_sec,
+                            max_sec,
+                            include_arrivals=include_arrivals,
+                            route_filter_folded=route_filter_folded,
                         )
-                        params: list[Any] = [*chunk]
-                        if include_arrivals:
-                            sql += (
-                                "AND ((st.departure_sec BETWEEN ? AND ?) "
-                                "OR (st.departure_sec IS NULL AND st.arrival_sec BETWEEN ? AND ?))"
-                            )
-                            params.extend([min_sec, max_sec, min_sec, max_sec])
-                        else:
-                            sql += (
-                                "AND st.departure_sec BETWEEN ? AND ? "
-                                "AND COALESCE(st.pickup_type, 0) != 1 "
-                                "AND NOT (t.stop_count > 1 AND t.max_stop_seq IS NOT NULL "
-                                "AND st.stop_sequence = t.max_stop_seq)"
-                            )
-                            params.extend([min_sec, max_sec])
-                        if route_filter_folded is not None:
-                            sql += " AND (r.route_short_name_folded = ? OR r.route_id_folded = ?)"
-                            params.extend([route_filter_folded, route_filter_folded])
-
                         for row in conn.execute(sql, params):
                             if row["service_id"] not in active_services:
                                 continue
-                            dep_sec_raw = row["departure_sec"]
-                            arr_sec_raw = row["arrival_sec"]
-                            if dep_sec_raw is not None:
-                                event_sec = int(dep_sec_raw)
-                            elif arr_sec_raw is not None:
-                                event_sec = int(arr_sec_raw)
-                            else:
-                                continue
-                            wall_dt = _wall_clock_dt(svc_date, event_sec)
-                            wall_utc = wall_dt.astimezone(UTC)
-                            if not (win_start_utc <= wall_utc <= win_end_utc):
-                                continue
-
-                            dedup_key = (
-                                svc_date_iso,
-                                row["trip_id"],
-                                int(row["stop_sequence"]),
-                                row["stop_id"],
-                                event_sec,
+                            projected = self._project_ephemeris_row(
+                                row, svc_date, svc_date_iso, win_start_utc, win_end_utc
                             )
+                            if projected is None:
+                                continue
+                            dedup_key, sort_entry = projected
                             if dedup_key in seen_keys:
                                 continue
                             seen_keys.add(dedup_key)
-
-                            arr_wall_time = (
-                                _wall_clock_dt(svc_date, int(arr_sec_raw)).strftime("%H:%M:%S")
-                                if arr_sec_raw is not None
-                                else None
-                            )
-                            headsign = row["stop_headsign"] or row["trip_headsign"] or ""
-                            dep_item: dict[str, Any] = {
-                                "departure_time": wall_dt.strftime("%H:%M:%S") if dep_sec_raw is not None else None,
-                                "departure_datetime": wall_dt.isoformat() if dep_sec_raw is not None else None,
-                                "gtfs_departure_time": (
-                                    format_gtfs_seconds(int(dep_sec_raw)) if dep_sec_raw is not None else None
-                                ),
-                                "arrival_time": arr_wall_time,
-                                "service_date": svc_date_iso,
-                                "route_id": row["route_id"],
-                                "route_short_name": row["route_short_name"],
-                                "route_long_name": row["route_long_name"],
-                                "route_type": row["route_type"],
-                                "route_type_label": route_type_label(row["route_type"]),
-                                "trip_id": row["trip_id"],
-                                "trip_headsign": headsign,
-                                "direction_id": row["direction_id"],
-                                "pickup_type": row["pickup_type"],
-                                "stop_id": row["stop_id"],
-                                "stop_name": row["stop_name"],
-                                "stop_sequence": row["stop_sequence"],
-                            }
-                            if dep_sec_raw is None:
-                                dep_item["arrival_datetime"] = wall_dt.isoformat()
-                            if row["trip_short_name"]:
-                                dep_item["trip_short_name"] = row["trip_short_name"]
-                            if row["platform_code"]:
-                                dep_item["platform_code"] = row["platform_code"]
-
-                            collected.append(
-                                (
-                                    wall_utc,
-                                    row["route_short_name"] or "",
-                                    row["trip_id"],
-                                    int(row["stop_sequence"]),
-                                    dep_item,
-                                )
-                            )
+                            collected.append(sort_entry)
 
             collected.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
             departures = [entry[4] for entry in collected[:limit]]
@@ -1646,12 +1826,11 @@ class GtfsEngine:
             result: dict[str, Any] = {
                 "stop": stop_summary,
                 "departures": departures,
-                "cross_midnight": cross_midnight,
             }
             if candidate_stops:
                 result["candidate_stops"] = candidate_stops
             return result
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError) as exc:
             raise UpstreamError(
                 source="gtfs",
                 message=f"Failed to query local GTFS SQLite cache ({db_path.name}): {exc}",
@@ -1665,38 +1844,42 @@ class GtfsEngine:
     async def stop_ephemeris(
         self,
         feed_id: str,
-        stop: str,
+        stop: str | int,
         *,
         date: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
-        route_short_name: str | None = None,
+        route_short_name: str | int | None = None,
         include_arrivals: bool = False,
         limit: int = 30,
         refresh: bool = False,
     ) -> dict[str, Any]:
         """Compute scheduled departures at a stop with full GTFS calendar & overnight support."""
-        if not isinstance(stop, str) or not stop.strip():
+        if isinstance(stop, bool):
+            raise ValueError("stop must be a non-empty stop_id, stop_code, or stop_name (not a boolean).")
+        if isinstance(stop, int):
+            stop_query = str(stop)
+        elif isinstance(stop, str):
+            stop_query = stop.strip()
+        else:
+            stop_query = ""
+        if not stop_query:
             raise ValueError("stop must be a non-empty stop_id, stop_code, or stop_name.")
-        capped_limit = clamp_limit(limit, default=30, max_limit=200)
+
+        if isinstance(route_short_name, bool):
+            raise ValueError("route_short_name must be a string or integer, not a boolean.")
+        if route_short_name is not None and not isinstance(route_short_name, (str, int)):
+            raise ValueError(f"route_short_name must be a string or integer, got {route_short_name!r}.")
         normalized_route = clean_str(route_short_name)
+
+        capped_limit = clamp_limit(limit, default=30, max_limit=200)
 
         now = rome_now()
         parsed_date = parse_date_rome(date, accept_compact_ymd=True)
         target_date = parsed_date if parsed_date is not None else now.date()
 
-        parsed_start = parse_time_hms(start_time, allow_2400=True)
-        start_sec = (
-            parsed_start[0] * 3600 + parsed_start[1] * 60 + parsed_start[2]
-            if parsed_start is not None
-            else now.hour * 3600 + now.minute * 60
-        )
-
-        parsed_end = parse_time_hms(end_time, allow_2400=True)
-        end_sec = (
-            parsed_end[0] * 3600 + parsed_end[1] * 60 + parsed_end[2]
-            if parsed_end is not None
-            else (start_sec + 2 * 3600) % 86400
+        win_start_utc, win_end_utc, start_hhmm, end_hhmm, cross_midnight = _compute_ephemeris_window(
+            target_date, now, start_time, end_time
         )
 
         spec = self._get_spec(feed_id)
@@ -1706,10 +1889,10 @@ class GtfsEngine:
         computed = await asyncio.to_thread(
             self._ephemeris_sync,
             db_path,
-            stop,
+            stop_query,
             target_date,
-            start_sec,
-            end_sec,
+            win_start_utc,
+            win_end_utc,
             normalized_route,
             capped_limit,
             include_arrivals=include_arrivals,
@@ -1722,9 +1905,9 @@ class GtfsEngine:
             "stop": computed["stop"],
             "date": target_date.isoformat(),
             "window": {
-                "start_time": _format_hhmm(start_sec),
-                "end_time": _format_hhmm(end_sec),
-                "cross_midnight": computed["cross_midnight"],
+                "start_time": start_hhmm,
+                "end_time": end_hhmm,
+                "cross_midnight": cross_midnight,
             },
             "route_filter": normalized_route,
             "count": len(departures),

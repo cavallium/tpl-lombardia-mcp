@@ -156,7 +156,7 @@ def _normalize_cache_key(
     else:
         norm_params = [(str(k), _encode_cache_param_value(v)) for k, v in params]
     norm_headers = sorted((k.lower(), v) for k, v in (headers or {}).items())
-    return json.dumps([prefix, url, norm_params, norm_headers], separators=(",", ":"), sort_keys=True)
+    return f"{prefix}:{json.dumps([url, norm_params, norm_headers], separators=(',', ':'), sort_keys=True)}"
 
 
 def _is_valid_cache_ttl(cache_ttl: float | None) -> bool:
@@ -194,6 +194,11 @@ def _strip_body_headers(headers: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in blocked}
 
 
+def _validate_max_bytes(max_bytes: int) -> None:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer.")
+
+
 def _check_content_length(response: httpx.Response, max_bytes: int, source: str) -> None:
     raw_len = response.headers.get("content-length")
     if not raw_len:
@@ -210,15 +215,46 @@ def _check_content_length(response: httpx.Response, max_bytes: int, source: str)
         )
 
 
+async def _ensure_status(
+    response: httpx.Response,
+    *,
+    source: str,
+    url: str | None = None,
+    allowed_statuses: tuple[int, ...] = (200,),
+) -> None:
+    if response.status_code not in allowed_statuses:
+        await response.aclose()
+        target = url if url is not None else str(response.url)
+        raise UpstreamError(
+            source=source,
+            message=f"Upstream returned HTTP {response.status_code} for {target}.",
+            status_code=response.status_code,
+        )
+
+
+def _decode_json_bytes(
+    raw: bytes,
+    *,
+    source: str,
+    url: str | None = None,
+    status_code: int | None = None,
+) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        where = f" from {url}" if url else ""
+        raise UpstreamError(
+            source=source,
+            message=f"Failed to decode JSON{where}: {exc}",
+            status_code=status_code,
+        ) from exc
+
+
 def _open_dest_file(dest_path: Path, opened: list[BinaryIO]) -> BinaryIO:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     fh = dest_path.open("wb")
     opened.append(fh)
     return fh
-
-
-def _write_chunk(fh: BinaryIO, data: bytes) -> None:
-    fh.write(data)
 
 
 def _close_and_maybe_unlink(fh: BinaryIO | None, dest_path: Path, *, unlink: bool) -> None:
@@ -403,6 +439,7 @@ class HttpClient:
         max_bytes: int,
     ) -> bytes:
         try:
+            _validate_max_bytes(max_bytes)
             _check_content_length(response, max_bytes, source)
             chunks = bytearray()
             async for chunk in response.aiter_bytes():
@@ -422,21 +459,13 @@ class HttpClient:
                 message=f"Timed out reading response from {response.url}: {exc}",
                 hint="Retry or increase TPL_LOMBARDIA_HTTP_TIMEOUT.",
             ) from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.StreamError) as exc:
             raise UpstreamError(
                 source=source,
                 message=f"Error reading response from {response.url}: {exc}",
             ) from exc
         finally:
             await response.aclose()
-
-    def _raise_for_status(self, response: httpx.Response, *, source: str, url: str) -> None:
-        if response.status_code < 200 or response.status_code >= 300:
-            raise UpstreamError(
-                source=source,
-                message=f"Upstream returned HTTP {response.status_code} for {url}.",
-                status_code=response.status_code,
-            )
 
     async def get_json(
         self,
@@ -449,12 +478,13 @@ class HttpClient:
         max_bytes: int = 10_000_000,
     ) -> Any:
         """Perform an HTTPS GET request and decode bounded JSON, with optional TTL caching."""
+        _validate_max_bytes(max_bytes)
         cache_key: str | None = None
         if _is_valid_cache_ttl(cache_ttl):
-            cache_key = _normalize_cache_key("get_json", url, params, headers)
+            cache_key = _normalize_cache_key("json", url, params, headers)
             cached = self.cache.get(cache_key)
-            if cached is not None:
-                return cached
+            if isinstance(cached, bytes):
+                return _decode_json_bytes(cached, source=source, url=url)
 
         response = await self._send_with_redirects(
             "GET",
@@ -464,22 +494,13 @@ class HttpClient:
             headers=headers,
             stream=True,
         )
-        if response.status_code < 200 or response.status_code >= 300:
-            await response.aclose()
-            self._raise_for_status(response, source=source, url=url)
+        await _ensure_status(response, source=source, url=url)
 
         raw = await self._read_bounded_bytes(response, source=source, max_bytes=max_bytes)
-        try:
-            data = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise UpstreamError(
-                source=source,
-                message=f"Failed to decode JSON from {response.url}: {exc}",
-                status_code=response.status_code,
-            ) from exc
+        data = _decode_json_bytes(raw, source=source, url=str(response.url), status_code=response.status_code)
 
         if cache_key is not None and cache_ttl is not None and data is not None:
-            self.cache.set(cache_key, data, cache_ttl)
+            self.cache.set(cache_key, raw, cache_ttl)
         return data
 
     async def post_json(
@@ -492,6 +513,7 @@ class HttpClient:
         max_bytes: int = 10_000_000,
     ) -> Any:
         """Perform an HTTPS POST request with JSON body and decode bounded JSON response."""
+        _validate_max_bytes(max_bytes)
         req_headers = dict(headers or {})
         if not any(k.lower() == "accept" for k in req_headers):
             req_headers["Accept"] = "application/json"
@@ -504,19 +526,10 @@ class HttpClient:
             headers=req_headers,
             stream=True,
         )
-        if response.status_code < 200 or response.status_code >= 300:
-            await response.aclose()
-            self._raise_for_status(response, source=source, url=url)
+        await _ensure_status(response, source=source, url=url, allowed_statuses=(200, 201))
 
         raw = await self._read_bounded_bytes(response, source=source, max_bytes=max_bytes)
-        try:
-            return json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise UpstreamError(
-                source=source,
-                message=f"Failed to decode JSON from {response.url}: {exc}",
-                status_code=response.status_code,
-            ) from exc
+        return _decode_json_bytes(raw, source=source, url=str(response.url), status_code=response.status_code)
 
     async def get_text(
         self,
@@ -529,11 +542,12 @@ class HttpClient:
         max_bytes: int = 10_000_000,
     ) -> str:
         """Perform an HTTPS GET request and decode bounded text, with optional TTL caching."""
+        _validate_max_bytes(max_bytes)
         cache_key: str | None = None
         if _is_valid_cache_ttl(cache_ttl):
-            cache_key = _normalize_cache_key("get_text", url, params, headers)
+            cache_key = _normalize_cache_key("text", url, params, headers)
             cached = self.cache.get(cache_key)
-            if cached is not None:
+            if isinstance(cached, str):
                 return cached
 
         response = await self._send_with_redirects(
@@ -544,9 +558,7 @@ class HttpClient:
             headers=headers,
             stream=True,
         )
-        if response.status_code < 200 or response.status_code >= 300:
-            await response.aclose()
-            self._raise_for_status(response, source=source, url=url)
+        await _ensure_status(response, source=source, url=url)
 
         encoding = response.charset_encoding or "utf-8"
         if encoding.lower().replace("_", "-") in ("utf-8", "utf8"):
@@ -571,6 +583,7 @@ class HttpClient:
         max_bytes: int = 150_000_000,
     ) -> dict[str, Any]:
         """Stream an HTTPS resource to disk with size bounds and HTTP 304 support."""
+        _validate_max_bytes(max_bytes)
         download_timeout = httpx.Timeout(
             self.config.gtfs_download_timeout,
             connect=self.config.http_timeout,
@@ -598,9 +611,7 @@ class HttpClient:
                 "final_url": final_url,
             }
 
-        if response.status_code < 200 or response.status_code >= 300:
-            await response.aclose()
-            self._raise_for_status(response, source=source, url=url)
+        await _ensure_status(response, source=source, url=url)
 
         bytes_written = 0
         completed = False
@@ -622,11 +633,11 @@ class HttpClient:
                 if len(buf) >= _STREAM_BUFFER_BYTES:
                     payload = bytes(buf)
                     buf.clear()
-                    await asyncio.to_thread(_write_chunk, fh, payload)
+                    await asyncio.to_thread(fh.write, payload)
             if buf:
                 payload = bytes(buf)
                 buf.clear()
-                await asyncio.to_thread(_write_chunk, fh, payload)
+                await asyncio.to_thread(fh.write, payload)
             await asyncio.to_thread(fh.close)
             fh = None
             completed = True
@@ -638,7 +649,7 @@ class HttpClient:
                 message=f"Timed out streaming download from {final_url}: {exc}",
                 hint="Retry or increase TPL_LOMBARDIA_GTFS_DOWNLOAD_TIMEOUT.",
             ) from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.StreamError) as exc:
             raise UpstreamError(
                 source=source,
                 message=f"HTTP error streaming download from {final_url}: {exc}",

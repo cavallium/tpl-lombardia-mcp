@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from datetime import date, datetime
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Literal, overload
 
 from .config import ROME_TZ
 from .http_client import UpstreamError, rome_now
@@ -56,14 +57,14 @@ class _HTMLStripper(HTMLParser):
         self._skip_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        lowered = tag.lower()
+        lowered = tag.rsplit(":", 1)[-1].lower()
         if lowered in _SKIP_TAGS:
             self._skip_depth += 1
         elif self._skip_depth == 0 and lowered in _BLOCK_TAGS:
             self.parts.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
-        lowered = tag.lower()
+        lowered = tag.rsplit(":", 1)[-1].lower()
         if lowered in _SKIP_TAGS:
             if self._skip_depth > 0:
                 self._skip_depth -= 1
@@ -71,7 +72,7 @@ class _HTMLStripper(HTMLParser):
             self.parts.append(" ")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        lowered = tag.lower()
+        lowered = tag.rsplit(":", 1)[-1].lower()
         if self._skip_depth == 0 and lowered in _BLOCK_TAGS:
             self.parts.append(" ")
 
@@ -168,27 +169,90 @@ def to_bool(val: Any, *, default: bool = False) -> bool:
     return default
 
 
-def clamp_limit(limit: int | None, *, default: int = 20, max_limit: int = 100) -> int:
-    """Validate and clamp a limit integer to ``[1, max_limit]``."""
-    if isinstance(max_limit, bool) or not isinstance(max_limit, int) or max_limit < 1:
-        raise ValueError(f"max_limit must be >= 1, got {max_limit!r}.")
-    if limit is None:
-        return max(1, min(default, max_limit))
-    if isinstance(limit, bool):
-        raise ValueError(f"limit must be an integer, got boolean {limit!r}.")
-    if isinstance(limit, int):
-        val = limit
-    elif isinstance(limit, str):
-        cleaned = limit.strip()
+def clamp_int(
+    value: int | str | None,
+    *,
+    default: int,
+    min_value: int = 1,
+    max_value: int = 100,
+    param_name: str = "limit",
+) -> int:
+    """Validate and clamp an integer parameter to ``[min_value, max_value]``."""
+    if isinstance(min_value, bool) or not isinstance(min_value, int):
+        raise ValueError(f"min_value must be an integer, got {min_value!r}.")
+    if isinstance(max_value, bool) or not isinstance(max_value, int):
+        raise ValueError(f"max_value must be an integer, got {max_value!r}.")
+    if max_value < min_value:
+        raise ValueError(f"max_value ({max_value}) must be >= min_value ({min_value}).")
+    if isinstance(default, bool) or not isinstance(default, int):
+        raise ValueError(f"default must be an integer, got {default!r}.")
+    if value is None:
+        return max(min_value, min(default, max_value))
+    if isinstance(value, bool):
+        raise ValueError(f"{param_name} must be an integer, got boolean {value!r}.")
+    if isinstance(value, int):
+        val = value
+    elif isinstance(value, str):
+        cleaned = value.strip()
         if not cleaned or not cleaned.isascii():
-            raise ValueError(f"Invalid limit value: {limit!r}.")
+            raise ValueError(f"Invalid {param_name} value: {value!r}.")
         try:
             val = int(cleaned)
         except ValueError as exc:
-            raise ValueError(f"Invalid limit value: {limit!r}.") from exc
+            raise ValueError(f"Invalid {param_name} value: {value!r}.") from exc
     else:
-        raise ValueError(f"Invalid limit value: {limit!r}.")
-    return max(1, min(val, max_limit))
+        raise ValueError(f"Invalid {param_name} value: {value!r}.")
+    return max(min_value, min(val, max_value))
+
+
+def clamp_limit(limit: int | str | None, *, default: int = 20, max_limit: int = 100) -> int:
+    """Validate and clamp a limit integer to ``[1, max_limit]``."""
+    if isinstance(max_limit, bool) or not isinstance(max_limit, int) or max_limit < 1:
+        raise ValueError(f"max_limit must be >= 1, got {max_limit!r}.")
+    return clamp_int(limit, default=default, min_value=1, max_value=max_limit, param_name="limit")
+
+
+def sanitize_coords(
+    lat: Any,
+    lon: Any,
+    *,
+    unwrap_list: bool = False,
+) -> tuple[float | None, float | None]:
+    """Coerce upstream coordinates to WGS84 floats, rejecting ``(0.0, 0.0)`` and out-of-bounds values."""
+    lat_f = to_float(lat, unwrap_list=unwrap_list)
+    lon_f = to_float(lon, unwrap_list=unwrap_list)
+    if lat_f is None or lon_f is None:
+        return (None, None)
+    if (lat_f == 0.0 and lon_f == 0.0) or not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+        return (None, None)
+    return (lat_f, lon_f)
+
+
+@overload
+def validate_coords(
+    lat: float | None,
+    lon: float | None,
+    *,
+    required: Literal[True],
+) -> tuple[float, float]: ...
+
+
+@overload
+def validate_coords(
+    lat: float | None,
+    lon: float | None,
+    *,
+    required: Literal[False] = False,
+) -> tuple[float, float] | None: ...
+
+
+@overload
+def validate_coords(
+    lat: float | None,
+    lon: float | None,
+    *,
+    required: bool,
+) -> tuple[float, float] | None: ...
 
 
 def validate_coords(
@@ -220,14 +284,47 @@ def validate_coords(
     return (lat_f, lon_f)
 
 
+@overload
 def validate_radius_km(
     radius_km: float | None,
     *,
     allow_zero: bool = False,
     max_km: float = 500.0,
+    required: Literal[True],
+) -> float: ...
+
+
+@overload
+def validate_radius_km(
+    radius_km: float | None,
+    *,
+    allow_zero: bool = False,
+    max_km: float = 500.0,
+    required: Literal[False] = False,
+) -> float | None: ...
+
+
+@overload
+def validate_radius_km(
+    radius_km: float | None,
+    *,
+    allow_zero: bool = False,
+    max_km: float = 500.0,
+    required: bool,
+) -> float | None: ...
+
+
+def validate_radius_km(
+    radius_km: float | None,
+    *,
+    allow_zero: bool = False,
+    max_km: float = 500.0,
+    required: bool = False,
 ) -> float | None:
-    """Validate an optional search radius in kilometers."""
+    """Validate an optional or required search radius in kilometers."""
     if radius_km is None:
+        if required:
+            raise ValueError("radius_km is required.")
         return None
     if isinstance(radius_km, bool):
         raise ValueError(f"radius_km must be a number, got boolean {radius_km!r}.")
@@ -324,7 +421,17 @@ def parse_rome_datetime(
 
     d = parsed_date if parsed_date is not None else base.date()
     h, m, s = parsed_time if parsed_time is not None else (base.hour, base.minute, base.second)
-    return datetime(d.year, d.month, d.day, h, m, s, tzinfo=ROME_TZ)
+    fold = base.fold if (parsed_time is None and d == base.date()) else 0
+    return datetime(d.year, d.month, d.day, h, m, s, tzinfo=ROME_TZ, fold=fold)
+
+
+async def gather_catching_exceptions(*awaitables: Awaitable[Any]) -> list[Any]:
+    """Run awaitables concurrently, returning values or ``Exception`` instances while re-raising ``BaseException``."""
+    results = await asyncio.gather(*awaitables, return_exceptions=True)
+    for item in results:
+        if isinstance(item, BaseException) and not isinstance(item, Exception):
+            raise item
+    return list(results)
 
 
 def strip_html(raw: str | None) -> str:
@@ -345,13 +452,16 @@ def format_error_dict(exc: Exception, *, default_source: str = "upstream") -> di
 
 
 __all__ = [
+    "clamp_int",
     "clamp_limit",
     "clean_str",
     "format_error_dict",
+    "gather_catching_exceptions",
     "get_str_field",
     "parse_date_rome",
     "parse_rome_datetime",
     "parse_time_hms",
+    "sanitize_coords",
     "strip_html",
     "to_bool",
     "to_float",

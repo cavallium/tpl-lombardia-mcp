@@ -19,6 +19,7 @@ from tpl_lombardia_mcp.rail import (
     TRENORD_STATIONS_URL,
     VIAGGIATRENO_BASE,
     RailClient,
+    _quote_path_segment,
     format_viaggiatreno_date,
 )
 
@@ -1425,3 +1426,329 @@ async def test_r3_delay_fields_coerce_stringified_and_reject_bool(tmp_path: Path
         assert status["stops"][0]["departure_delay"] == 4
         assert status["stops"][1]["arrival_delay"] == -1
         assert status["stops"][1]["departure_delay"] is None
+
+
+async def test_r4_dot_segment_rejection_and_percent_encoding(tmp_path: Path) -> None:
+    dt = datetime(2026, 12, 24, 14, 0, 0, tzinfo=ROME_TZ)
+    requested_urls: list[str] = []
+    valid_ms = "1798066801234"
+
+    # Direct helper checks
+    for bad in (".", "..", " .. ", ""):
+        with pytest.raises(ValueError, match="path segment"):
+            _quote_path_segment(bad, param_name="query")
+        with pytest.raises(UpstreamError, match="path segment"):
+            _quote_path_segment(bad, param_name="origin_id", upstream_source="viaggiatreno")
+    assert _quote_path_segment("S. Donato", param_name="query") == "S%2E%20Donato"
+    assert _quote_path_segment("..", param_name="x", allow_dots=True) == "%2E%2E"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url == f"{VIAGGIATRENO_BASE}/elencoStazioni/1":
+            return httpx.Response(
+                200,
+                json=[
+                    {"codiceStazione": "..", "localita": {"nomeLungo": "TRAVERSAL STATION", "id": ".."}},
+                ],
+            )
+        if url == TRENORD_STATIONS_URL:
+            return httpx.Response(200, json=[])
+        if url == f"{VIAGGIATRENO_BASE}/cercaStazione/S%2E%20Donato":
+            return httpx.Response(200, json=[{"id": "S01800", "nomeLungo": "SAN DONATO"}])
+        if url == f"{VIAGGIATRENO_BASE}/cercaNumeroTrenoTrenoAutocomplete/777":
+            return httpx.Response(200, text=f"777 - BAD|777-..-{valid_ms}\n")
+        if url == f"{VIAGGIATRENO_BASE}/cercaNumeroTrenoTrenoAutocomplete/778":
+            return httpx.Response(200, text=f"778 - BAD|778-.-{valid_ms}\n")
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    rail, _, async_client = _make_rail_client(tmp_path, handler)
+    async with async_client:
+        # Caller input "." / ".." rejected with ValueError before any HTTP call
+        with pytest.raises(ValueError, match="train_number"):
+            await rail.get_train_status("..")
+        with pytest.raises(ValueError, match="train_number"):
+            await rail.get_train_status(".")
+        assert requested_urls == []
+
+        # Upstream dot-segment origin_id rejected with UpstreamError before andamentoTreno
+        with pytest.raises(UpstreamError, match="origin_id"):
+            await rail.get_train_status("777")
+        with pytest.raises(UpstreamError, match="origin_id"):
+            await rail.get_train_status("778")
+        assert not any("andamentoTreno" in u for u in requested_urls)
+
+        # Upstream dot-segment station_id rejected with UpstreamError before partenze
+        with pytest.raises(UpstreamError, match="station_id"):
+            await rail.get_station_board("Traversal Station", dt=dt)
+        assert not any("/partenze/" in u for u in requested_urls)
+
+        # Dots in station names are percent-encoded as %2E and fallback uses _project_station
+        fallback = await rail.search_stations("S. Donato")
+        assert f"{VIAGGIATRENO_BASE}/cercaStazione/S%2E%20Donato" in requested_urls
+        assert fallback["count"] == 1
+        assert fallback["stations"][0] == {
+            "station_id": "S01800",
+            "name": "SAN DONATO",
+            "sources": ["viaggiatreno"],
+        }
+
+
+async def test_r4_stringified_booleans_via_to_bool(tmp_path: Path) -> None:
+    dt = datetime(2026, 12, 24, 14, 0, 0, tzinfo=ROME_TZ)
+    encoded_dt = format_viaggiatreno_date(dt)
+    ms = "1798066801234"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == f"{VIAGGIATRENO_BASE}/partenze/S01700/{encoded_dt}":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "numeroTreno": 1001,
+                        "destinazione": "COMO",
+                        "compOrarioPartenza": "14:05",
+                        "circolante": "false",
+                        "inStazione": "0",
+                    },
+                    {
+                        "numeroTreno": 1002,
+                        "destinazione": "LECCO",
+                        "compOrarioPartenza": "14:10",
+                        "circolante": "true",
+                        "inStazione": "1",
+                    },
+                ],
+            )
+        if url == f"{VIAGGIATRENO_BASE}/cercaNumeroTrenoTrenoAutocomplete/1001":
+            return httpx.Response(200, text=f"1001 - MILANO|1001-S01700-{ms}\n")
+        if url == f"{VIAGGIATRENO_BASE}/andamentoTreno/S01700/1001/{ms}":
+            return httpx.Response(
+                200,
+                json={
+                    "numeroTreno": 1001,
+                    "origine": "MILANO",
+                    "destinazione": "COMO",
+                    "circolante": "false",
+                    "nonPartito": "0",
+                    "fermate": [],
+                },
+            )
+        if url == f"{LEFRECCE_BASE}/ticket/solutions":
+            return httpx.Response(
+                200,
+                json={
+                    "solutions": [
+                        {
+                            "solution": {
+                                "origin": "Milano Centrale",
+                                "destination": "Bergamo",
+                                "price": {"amount": 6.0, "currency": "EUR", "hideAmount": "false"},
+                                "nodes": [],
+                            }
+                        },
+                        {
+                            "solution": {
+                                "origin": "Milano Centrale",
+                                "destination": "Bergamo",
+                                "price": {"amount": 7.0, "currency": "EUR", "hideAmount": "true"},
+                                "nodes": [],
+                            }
+                        },
+                    ]
+                },
+            )
+        if url == TRENORD_DIRETTRICI_URL:
+            return httpx.Response(
+                200,
+                json=[
+                    {"nome": "D001", "descrizione": "LINEA A", "alert": "false", "severity_code": 0, "news": []},
+                    {"nome": "D002", "descrizione": "LINEA B", "alert": "0", "severity_code": 0, "news": []},
+                    {"nome": "D003", "descrizione": "LINEA C", "alert": "true", "severity_code": 0, "news": []},
+                ],
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    rail, _, async_client = _make_rail_client(tmp_path, handler)
+    async with async_client:
+        board = await rail.get_station_board("S01700", dt=dt)
+        assert board["trains"][0]["running"] is False
+        assert board["trains"][0]["at_station"] is False
+        assert board["trains"][1]["running"] is True
+        assert board["trains"][1]["at_station"] is True
+
+        status = await rail.get_train_status("1001")
+        assert status["running"] is False
+        assert status["not_departed"] is False
+
+        trip = await rail.plan_rail_trip(830001700, 830001529, date="2026-12-24", time="14:00")
+        assert trip["itineraries"][0]["price"] == {"amount": 6.0, "currency": "EUR"}
+        assert trip["itineraries"][1]["price"] is None
+
+        all_dirs = await rail.get_trenord_direttrici(alerts_only=False)
+        assert [d["alert"] for d in all_dirs["direttrici"]] == [False, False, True]
+        alert_dirs = await rail.get_trenord_direttrici(alerts_only=True)
+        assert [d["code"] for d in alert_dirs["direttrici"]] == ["D003"]
+
+
+async def test_r4_plan_rail_trip_integer_ids_and_validation(tmp_path: Path) -> None:
+    posted_body: dict[str, Any] = {}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if url == f"{LEFRECCE_BASE}/ticket/solutions":
+            posted_body.update(json.loads(request.content.decode()))
+            return httpx.Response(200, json={"solutions": []})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    rail, _, async_client = _make_rail_client(tmp_path, handler)
+    async with async_client:
+        res = await rail.plan_rail_trip(origin=830001700, destination=830001529, date="2026-12-24", time="14:00")
+        assert calls == [f"{LEFRECCE_BASE}/ticket/solutions"]
+        assert posted_body["departureLocationId"] == 830001700
+        assert posted_body["arrivalLocationId"] == 830001529
+        assert res["origin"] == {"id": 830001700, "name": "830001700"}
+        assert res["destination"] == {"id": 830001529, "name": "830001529"}
+
+        for bad_endpoint in (True, False, 0, -10, "0", "   ", None, 1.5):
+            with pytest.raises(ValueError, match="origin"):
+                await rail.plan_rail_trip(bad_endpoint, 830001529)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="destination"):
+                await rail.plan_rail_trip(830001700, bad_endpoint)  # type: ignore[arg-type]
+        assert len(calls) == 1
+
+
+async def test_r4_get_station_board_default_dt_hits_20s_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    timestamps = iter(
+        [
+            datetime(2026, 12, 24, 14, 5, 11, 123456, tzinfo=ROME_TZ),
+            datetime(2026, 12, 24, 14, 5, 29, 987654, tzinfo=ROME_TZ),
+        ]
+    )
+    monkeypatch.setattr("tpl_lombardia_mcp.rail.rome_now", lambda: next(timestamps))
+
+    expected_dt = format_viaggiatreno_date(datetime(2026, 12, 24, 14, 5, 0, tzinfo=ROME_TZ))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert str(request.url) == f"{VIAGGIATRENO_BASE}/partenze/S01700/{expected_dt}"
+        return httpx.Response(200, json=[])
+
+    rail, _, async_client = _make_rail_client(tmp_path, handler)
+    async with async_client:
+        res1 = await rail.get_station_board("S01700")
+        res2 = await rail.get_station_board("S01700")
+        assert calls == 1
+        assert res1["queried_at"] == "2026-12-24T14:05:00+01:00"
+        assert res2["queried_at"] == "2026-12-24T14:05:00+01:00"
+
+
+async def test_r4_non_str_inputs_and_whitespace_query_echo(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Should not have made HTTP call to {request.url}")
+
+    rail, _, async_client = _make_rail_client(tmp_path, handler)
+    async with async_client:
+        # Whitespace-only query returns cleaned empty string (R4Z-9)
+        ws = await rail.search_stations("   \t  ")
+        assert ws["query"] == ""
+        assert ws["count"] == 0
+
+        for bad in (123, None, ["Milano"]):
+            with pytest.raises(ValueError, match="query"):
+                await rail.search_stations(bad)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="station"):
+                await rail.get_station_board(bad)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="board_type"):
+                await rail.get_station_board("S01700", board_type=bad)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="origin_station_id"):
+            await rail.get_train_status("2229", origin_station_id=123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="query"):
+            await rail.get_trenord_direttrici(query=123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="dt"):
+            await rail.get_station_board("S01700", dt="2026-12-24")  # type: ignore[arg-type]
+
+
+async def test_r4_uncovered_branches_andamento_solutions_direttrici(tmp_path: Path) -> None:
+    ms = "1798066801234"
+    andamento_mode = "403"
+    direttrici_mode = "non_list"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == f"{VIAGGIATRENO_BASE}/cercaNumeroTrenoTrenoAutocomplete/2229":
+            return httpx.Response(200, text=f"2229 - MILANO|2229-S01700-{ms}\n")
+        if url == f"{VIAGGIATRENO_BASE}/andamentoTreno/S01700/2229/{ms}":
+            if andamento_mode == "403":
+                return httpx.Response(403, text="Forbidden")
+            if andamento_mode == "non_dict":
+                return httpx.Response(200, json=["not", "an", "object"])
+            return httpx.Response(
+                200,
+                json={
+                    "numeroTreno": 2229,
+                    "origine": "MILANO",
+                    "destinazione": "BERGAMO",
+                    "stazioneUltimoRilevamento": "--",
+                    "fermate": [],
+                },
+            )
+        if url == f"{LEFRECCE_BASE}/ticket/solutions":
+            return httpx.Response(200, json=["not-a-dict"])
+        if url == TRENORD_DIRETTRICI_URL:
+            if direttrici_mode == "non_list":
+                return httpx.Response(200, json={"error": "bad"})
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "nome": "D001",
+                        "descrizione": "MILANO-BERGAMO",
+                        "alert": True,
+                        "severity_code": 1,
+                        "news": [{"title": f"N{i}", "description": f"D{i}"} for i in range(25)],
+                    }
+                ],
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    rail, _, async_client = _make_rail_client(tmp_path, handler)
+    async with async_client:
+        # 1) andamentoTreno 403 includes Akamai hint
+        with pytest.raises(UpstreamError) as exc_403:
+            await rail.get_train_status("2229")
+        assert exc_403.value.status_code == 403
+        assert exc_403.value.hint is not None
+        assert "Akamai" in exc_403.value.hint
+
+        # 2) andamentoTreno non-dict payload raises UpstreamError
+        andamento_mode = "non_dict"
+        with pytest.raises(UpstreamError, match="non-object"):
+            await rail.get_train_status("2229")
+
+        # 3) "--" last sighting sentinel maps to None
+        andamento_mode = "sentinel"
+        # Use fresh cache key by clearing http cache for andamentoTreno
+        rail._http.cache.clear()
+        status = await rail.get_train_status("2229")
+        assert status["last_sighting_station"] is None
+
+        # 4) Non-dict /ticket/solutions raises UpstreamError
+        with pytest.raises(UpstreamError, match="non-object"):
+            await rail.plan_rail_trip(830001700, 830001529)
+
+        # 5) Non-list direttrici raises UpstreamError and does not poison cache; news_limit caps at 20
+        with pytest.raises(UpstreamError, match="non-list"):
+            await rail.get_trenord_direttrici()
+        direttrici_mode = "valid"
+        dirs = await rail.get_trenord_direttrici(news_limit=99)
+        assert len(dirs["direttrici"][0]["news"]) == 20

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import sqlite3
 import zipfile
 from datetime import UTC, date, datetime, timedelta
@@ -16,10 +17,12 @@ import pytest
 from tpl_lombardia_mcp.config import GTFS_FEEDS, ROME_TZ, Config
 from tpl_lombardia_mcp.gtfs import (
     GtfsEngine,
+    _acquire_file_lock,
     _format_ymd,
     _format_ymd_iso,
     _open_csv_member,
     _open_sqlite,
+    _select_whitelisted_members,
     _wall_clock_dt,
     _wall_time_utc,
     format_gtfs_seconds,
@@ -247,8 +250,8 @@ async def test_ensure_feed_downloads_indexes_sqlite_safely_and_ignores_shapes(tm
         # shapes ignored, and targeted indexes created (NO stop_times(trip_id) index!)
         db_path = http.config.cache_dir / "atm.sqlite"
         assert db_path.exists()
-        leftovers = [p.name for p in http.config.cache_dir.iterdir()]
-        assert leftovers == ["atm.sqlite"]
+        leftovers = {p.name for p in http.config.cache_dir.iterdir()}
+        assert leftovers == {"atm.sqlite", "atm.sqlite.meta.json", "atm.sqlite.lock"}
 
         conn = sqlite3.connect(str(db_path))
         try:
@@ -326,20 +329,27 @@ async def test_ensure_feed_304_not_modified_updates_checked_at_without_reindexin
     try:
         meta1 = await engine.ensure_feed("atm")
         db_path = http.config.cache_dir / "atm.sqlite"
-        inode_before = db_path.stat().st_ino
+        sidecar_path = http.config.cache_dir / "atm.sqlite.meta.json"
+        stat_before = db_path.stat()
 
-        # Backdate checked_at to force TTL expiry
+        # Backdate checked_at in the JSON sidecar (never modifying atm.sqlite!) to force TTL expiry
         old_ts = (datetime.now(ROME_TZ) - timedelta(hours=48)).isoformat()
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("UPDATE meta SET value = ? WHERE key = 'checked_at'", (old_ts,))
-        conn.commit()
-        conn.close()
+        sidecar_data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        sidecar_data["checked_at"] = old_ts
+        sidecar_path.write_text(json.dumps(sidecar_data), encoding="utf-8")
 
         meta2 = await engine.ensure_feed("atm")
         assert len(requests_seen) == 2
-        assert db_path.stat().st_ino == inode_before  # Same SQLite file, not rebuilt!
+        stat_after = db_path.stat()
+        assert stat_after.st_ino == stat_before.st_ino  # Same SQLite file, not rebuilt!
+        assert stat_after.st_mtime_ns == stat_before.st_mtime_ns  # SQLite file never opened RW / never touched!
+        assert not (http.config.cache_dir / "atm.sqlite-journal").exists()
         assert meta2["checked_at"] != old_ts
         assert meta2["downloaded_at"] == meta1["downloaded_at"]
+
+        updated_sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        assert updated_sidecar["checked_at"] == meta2["checked_at"]
+        assert updated_sidecar["downloaded_at"] == meta1["downloaded_at"]
 
         # Subsequent call is fresh again -> no 3rd HTTP request
         await engine.ensure_feed("atm")
@@ -363,12 +373,11 @@ async def test_stale_cache_fallback_on_ttl_refresh_error(tmp_path: Path) -> None
     engine, http = _make_engine(tmp_path, handler, gtfs_ttl_hours=24.0)
     try:
         await engine.ensure_feed("atm")
-        db_path = http.config.cache_dir / "atm.sqlite"
+        sidecar_path = http.config.cache_dir / "atm.sqlite.meta.json"
         old_ts = (datetime.now(ROME_TZ) - timedelta(hours=48)).isoformat()
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("UPDATE meta SET value = ? WHERE key = 'checked_at'", (old_ts,))
-        conn.commit()
-        conn.close()
+        sidecar_data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        sidecar_data["checked_at"] = old_ts
+        sidecar_path.write_text(json.dumps(sidecar_data), encoding="utf-8")
 
         # TTL refresh with refresh=False falls back to cached DB with stale_cache_warning
         meta = await engine.ensure_feed("atm", refresh=False)
@@ -408,9 +417,9 @@ async def test_zip_bomb_protection_header_and_stream_enforcement(tmp_path: Path)
             await engine.ensure_feed("atm")
         assert "uncompressed" in exc_info.value.message.lower() or "size" in exc_info.value.message.lower()
 
-        # Ensure zero leftover temp files or corrupt final DB
+        # Ensure zero leftover temp files or corrupt final DB (only persistent lock file allowed)
         if http.config.cache_dir.exists():
-            assert list(http.config.cache_dir.iterdir()) == []
+            assert [p.name for p in http.config.cache_dir.iterdir() if not p.name.endswith(".lock")] == []
     finally:
         await http.aclose()
 
@@ -449,7 +458,7 @@ async def test_zip_bomb_spoofed_header_stream_byte_counter(tmp_path: Path, monke
         with pytest.raises(UpstreamError):
             await engine.ensure_feed("atm")
         if http.config.cache_dir.exists():
-            assert list(http.config.cache_dir.iterdir()) == []
+            assert [p.name for p in http.config.cache_dir.iterdir() if not p.name.endswith(".lock")] == []
     finally:
         await http.aclose()
 
@@ -731,7 +740,7 @@ async def test_bad_zip_and_stale_fallback_propagation(tmp_path: Path) -> None:
             await engine1.ensure_feed("atm")
         assert "not a valid zip" in exc_info.value.message.lower()
         if http1.config.cache_dir.exists():
-            assert list(http1.config.cache_dir.iterdir()) == []
+            assert [p.name for p in http1.config.cache_dir.iterdir() if not p.name.endswith(".lock")] == []
     finally:
         await http1.aclose()
 
@@ -873,7 +882,7 @@ async def test_corrupt_csv_and_deflate_errors_convert_to_upstream_error_and_stal
             await engine1.ensure_feed("atm")
         assert exc_info.value.source == "gtfs:atm"
         if http1.config.cache_dir.exists():
-            assert list(http1.config.cache_dir.iterdir()) == []
+            assert [p.name for p in http1.config.cache_dir.iterdir() if not p.name.endswith(".lock")] == []
     finally:
         await http1.aclose()
 
@@ -911,37 +920,65 @@ async def test_corrupt_csv_and_deflate_errors_convert_to_upstream_error_and_stal
             await engine3.ensure_feed("atm")
         assert exc_info3.value.source == "gtfs:atm"
         if http3.config.cache_dir.exists():
-            assert list(http3.config.cache_dir.iterdir()) == []
+            assert [p.name for p in http3.config.cache_dir.iterdir() if not p.name.endswith(".lock")] == []
     finally:
         await http3.aclose()
 
 
 @pytest.mark.asyncio
-async def test_corrupt_sqlite_during_query_and_touch_raises_upstream_error(tmp_path: Path) -> None:
+async def test_corrupt_sqlite_during_query_and_sidecar_oserror_raises_upstream_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=_sample_atm_like_zip()))
     try:
         corrupt_db = tmp_path / "corrupt.sqlite"
         corrupt_db.write_bytes(b"not a valid sqlite database file")
 
-        with pytest.raises(UpstreamError) as touch_exc:
-            engine._touch_checked_at(corrupt_db, '"e1"', None)
-        assert touch_exc.value.source == "gtfs"
+        blocking_file = tmp_path / "not_a_dir"
+        blocking_file.write_text("file", encoding="utf-8")
+        with pytest.raises(UpstreamError) as sidecar_exc:
+            engine._write_meta_sidecar(blocking_file / "corrupt.sqlite", {"checked_at": "2026-12-18T00:00:00Z"})
+        assert sidecar_exc.value.source == "gtfs"
 
         with pytest.raises(UpstreamError) as search_exc:
             engine._search_sync(corrupt_db, "stops", "Duomo", None, None, 1.0, 10)
         assert search_exc.value.source == "gtfs"
 
+        win_start = datetime(2026, 12, 18, 7, 0, tzinfo=UTC)
+        win_end = datetime(2026, 12, 18, 8, 0, tzinfo=UTC)
         with pytest.raises(UpstreamError) as eph_exc:
             engine._ephemeris_sync(
                 corrupt_db,
                 "ST_CENTRALE",
-                datetime(2026, 12, 18, tzinfo=ROME_TZ).date(),
-                8 * 3600,
-                9 * 3600,
+                date(2026, 12, 18),
+                win_start,
+                win_end,
                 None,
                 10,
             )
         assert eph_exc.value.source == "gtfs"
+
+        # OSError in _search_sync and _ephemeris_sync (e.g. unreadable path resolution) also wraps to UpstreamError
+        def _boom_resolve(self: Path, strict: bool = False) -> Path:
+            raise PermissionError("unreadable path")
+
+        monkeypatch.setattr(Path, "resolve", _boom_resolve)
+        with pytest.raises(UpstreamError) as search_os_exc:
+            engine._search_sync(corrupt_db, "stops", "Duomo", None, None, 1.0, 10)
+        assert search_os_exc.value.source == "gtfs"
+
+        with pytest.raises(UpstreamError) as eph_os_exc:
+            engine._ephemeris_sync(
+                corrupt_db,
+                "ST_CENTRALE",
+                date(2026, 12, 18),
+                win_start,
+                win_end,
+                None,
+                10,
+            )
+        assert eph_os_exc.value.source == "gtfs"
     finally:
         await http.aclose()
 
@@ -1899,3 +1936,475 @@ def test_wall_time_utc_spring_forward_gap_pre_1970_and_post_3000() -> None:
     post_date = date(3050, 3, 31)
     assert _wall_time_utc(post_date, 2 * 3600 + 30 * 60, fold=0) == datetime(3050, 3, 31, 1, 0, 0, tzinfo=UTC)
     assert _wall_time_utc(post_date, 2 * 3600 + 30 * 60, fold=1) == datetime(3050, 3, 31, 0, 59, 59, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_meta_sidecar_fallback_and_304_updates_validators_without_touching_sqlite(tmp_path: Path) -> None:
+    zip_data = _sample_atm_like_zip()
+    requests_seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        if len(requests_seen) == 1:
+            return httpx.Response(
+                200,
+                content=zip_data,
+                headers={"ETag": '"v1"', "Last-Modified": "Tue, 01 Dec 2026 22:00:20 GMT"},
+            )
+        if len(requests_seen) == 2:
+            assert request.headers.get("if-none-match") == '"v1"'
+            return httpx.Response(
+                304,
+                headers={"ETag": '"v2"', "Last-Modified": "Wed, 02 Dec 2026 10:00:00 GMT"},
+            )
+        assert request.headers.get("if-none-match") == '"v2"'
+        assert request.headers.get("if-modified-since") == "Wed, 02 Dec 2026 10:00:00 GMT"
+        return httpx.Response(304)
+
+    engine, http = _make_engine(tmp_path, handler, gtfs_ttl_hours=24.0)
+    try:
+        meta1 = await engine.ensure_feed("atm")
+        db_path = http.config.cache_dir / "atm.sqlite"
+        sidecar_path = http.config.cache_dir / "atm.sqlite.meta.json"
+        stat_initial = db_path.stat()
+
+        # 1) Missing sidecar falls back cleanly to SQLite meta
+        sidecar_path.unlink()
+        m_missing = engine._read_meta(db_path)
+        assert m_missing is not None
+        assert m_missing["etag"] == '"v1"'
+        assert m_missing["downloaded_at"] == meta1["downloaded_at"]
+
+        # 2) Corrupt JSON, non-dict JSON, and mismatched downloaded_at/schema_version fall back to SQLite meta
+        for bad_payload in (
+            "{not-valid-json",
+            "[]",
+            json.dumps({"downloaded_at": "wrong", "schema_version": "2", "etag": '"stale"'}),
+            json.dumps({"downloaded_at": meta1["downloaded_at"], "schema_version": "99", "etag": '"stale"'}),
+            json.dumps({"downloaded_at": 123, "schema_version": "2", "etag": '"stale"'}),
+        ):
+            sidecar_path.write_text(bad_payload, encoding="utf-8")
+            m_bad = engine._read_meta(db_path)
+            assert m_bad is not None
+            assert m_bad["etag"] == '"v1"'
+
+        # 3) HTTP 304 updates ETag & Last-Modified in sidecar without touching atm.sqlite
+        old_ts = (datetime.now(UTC) - timedelta(hours=48)).isoformat()
+        sidecar_path.write_text(
+            json.dumps(
+                {
+                    "checked_at": old_ts,
+                    "etag": '"v1"',
+                    "last_modified": "Tue, 01 Dec 2026 22:00:20 GMT",
+                    "downloaded_at": meta1["downloaded_at"],
+                    "schema_version": "2",
+                }
+            ),
+            encoding="utf-8",
+        )
+        await engine.ensure_feed("atm")
+        assert len(requests_seen) == 2
+        assert db_path.stat().st_ino == stat_initial.st_ino
+        assert db_path.stat().st_mtime_ns == stat_initial.st_mtime_ns
+        m_after_304 = engine._read_meta(db_path)
+        assert m_after_304 is not None
+        assert m_after_304["etag"] == '"v2"'
+        assert m_after_304["last_modified"] == "Wed, 02 Dec 2026 10:00:00 GMT"
+
+        # 4) Force refresh sends updated ETag/Last-Modified from sidecar
+        await engine.ensure_feed("atm", refresh=True)
+        assert len(requests_seen) == 3
+        assert db_path.stat().st_ino == stat_initial.st_ino
+        assert db_path.stat().st_mtime_ns == stat_initial.st_mtime_ns
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cross_process_file_lock_oserror_and_reread_skips_duplicate_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zip_data = _sample_atm_like_zip()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, content=zip_data)
+
+    # 1) Lock OSError on cold cache raises UpstreamError
+    engine1, http1 = _make_engine(tmp_path / "cold_lock", handler)
+    try:
+
+        def _boom_lock(lock_path: Path) -> Any:
+            raise PermissionError("cannot open lock")
+
+        monkeypatch.setattr("tpl_lombardia_mcp.gtfs._acquire_file_lock", _boom_lock)
+        with pytest.raises(UpstreamError, match="Failed to acquire GTFS cache lock") as exc_info:
+            await engine1.ensure_feed("atm")
+        assert exc_info.value.source == "gtfs:atm"
+        assert calls == 0
+    finally:
+        await http1.aclose()
+
+    # 2) Lock OSError on TTL refresh falls back to stale cache (refresh=False) and raises (refresh=True)
+    monkeypatch.undo()
+    engine2, http2 = _make_engine(tmp_path / "stale_lock", handler, gtfs_ttl_hours=0.0)
+    try:
+        await engine2.ensure_feed("atm")
+        assert calls == 1
+
+        def _boom_lock2(lock_path: Path) -> Any:
+            raise OSError("lock dir read-only")
+
+        monkeypatch.setattr("tpl_lombardia_mcp.gtfs._acquire_file_lock", _boom_lock2)
+        stale = await engine2.ensure_feed("atm", refresh=False)
+        assert stale["cached"] is True
+        assert "stale_cache_warning" in stale
+        assert "Failed to acquire GTFS cache lock" in stale["stale_cache_warning"]
+
+        with pytest.raises(UpstreamError, match="Failed to acquire GTFS cache lock"):
+            await engine2.ensure_feed("atm", refresh=True)
+    finally:
+        await http2.aclose()
+
+    # 3) If another process refreshed the sidecar while waiting for the file lock, re-read skips HTTP
+    monkeypatch.undo()
+    engine3, http3 = _make_engine(tmp_path / "peer_refresh", handler, gtfs_ttl_hours=24.0)
+    try:
+        calls = 0
+        await engine3.ensure_feed("atm")
+        assert calls == 1
+        sidecar_path = http3.config.cache_dir / "atm.sqlite.meta.json"
+        data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        data["checked_at"] = (datetime.now(UTC) - timedelta(hours=48)).isoformat()
+        sidecar_path.write_text(json.dumps(data), encoding="utf-8")
+
+        real_acquire = _acquire_file_lock
+
+        def _peer_refreshes_before_lock(lock_path: Path) -> Any:
+            fh = real_acquire(lock_path)
+            refreshed = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            refreshed["checked_at"] = datetime.now(UTC).isoformat()
+            sidecar_path.write_text(json.dumps(refreshed), encoding="utf-8")
+            return fh
+
+        monkeypatch.setattr("tpl_lombardia_mcp.gtfs._acquire_file_lock", _peer_refreshes_before_lock)
+        meta_after = await engine3.ensure_feed("atm")
+        assert meta_after["cached"] is True
+        assert calls == 1  # No duplicate HTTP download!
+    finally:
+        await http3.aclose()
+
+    # 4) _acquire_file_lock closes fh if flock raises OSError
+    monkeypatch.undo()
+
+    class _FakeFcntl:
+        LOCK_EX = 2
+        LOCK_UN = 8
+
+        @staticmethod
+        def flock(fd: int, op: int) -> None:
+            raise OSError("flock unsupported")
+
+    monkeypatch.setattr("tpl_lombardia_mcp.gtfs._fcntl", _FakeFcntl)
+    with pytest.raises(OSError, match="flock unsupported"):
+        _acquire_file_lock(tmp_path / "fail_flock.lock")
+
+
+@pytest.mark.asyncio
+async def test_dst_default_2h_window_spring_forward_and_fall_back_fold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zip_data = _make_zip_bytes(
+        {
+            "stops.txt": (
+                "stop_id,stop_name,stop_lat,stop_lon,location_type\n"
+                "ST_1,Milano Centrale,45.4859,9.2043,0\n"
+                "ST_2,Duomo,45.4642,9.1900,0\n"
+            ),
+            "routes.txt": "route_id,route_short_name,route_long_name,route_type\nR_N1,N1,Notturna 1,3\n",
+            "calendar_dates.txt": "service_id,date,exception_type\nSVC_SP,20260329,1\nSVC_FB,20261025,1\n",
+            "trips.txt": (
+                "route_id,service_id,trip_id,trip_headsign\n"
+                "R_N1,SVC_SP,T_SP_0030,Duomo\n"
+                "R_N1,SVC_SP,T_SP_0130,Duomo\n"
+                "R_N1,SVC_SP,T_SP_0315,Duomo\n"
+                "R_N1,SVC_SP,T_SP_0345,Duomo\n"
+                "R_N1,SVC_SP,T_SP_0430,Duomo\n"
+                "R_N1,SVC_FB,T_FB_0130,Duomo\n"
+                "R_N1,SVC_FB,T_FB_0230_F0,Duomo\n"
+                "R_N1,SVC_FB,T_FB_0230_F1,Duomo\n"
+                "R_N1,SVC_FB,T_FB_0330,Duomo\n"
+            ),
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                # Spring-forward 2026-03-29 (anchor = 2026-03-28 22:00Z = 2026-03-28 23:00+01:00)
+                "T_SP_0030,01:30:00,01:30:00,ST_1,1\n"  # 00:30+01:00
+                "T_SP_0030,01:40:00,01:40:00,ST_2,2\n"
+                "T_SP_0130,02:30:00,02:30:00,ST_1,1\n"  # 01:30+01:00
+                "T_SP_0130,02:40:00,02:40:00,ST_2,2\n"
+                "T_SP_0315,03:15:00,03:15:00,ST_1,1\n"  # 03:15+02:00
+                "T_SP_0315,03:25:00,03:25:00,ST_2,2\n"
+                "T_SP_0345,03:45:00,03:45:00,ST_1,1\n"  # 03:45+02:00
+                "T_SP_0345,03:55:00,03:55:00,ST_2,2\n"
+                "T_SP_0430,04:30:00,04:30:00,ST_1,1\n"  # 04:30+02:00
+                "T_SP_0430,04:40:00,04:40:00,ST_2,2\n"
+                # Fall-back 2026-10-25 (anchor = 2026-10-24 23:00Z = 2026-10-25 01:00+02:00)
+                "T_FB_0130,00:30:00,00:30:00,ST_1,1\n"  # 01:30+02:00
+                "T_FB_0130,00:40:00,00:40:00,ST_2,2\n"
+                "T_FB_0230_F0,01:30:00,01:30:00,ST_1,1\n"  # 02:30+02:00 (fold=0)
+                "T_FB_0230_F0,01:40:00,01:40:00,ST_2,2\n"
+                "T_FB_0230_F1,02:30:00,02:30:00,ST_1,1\n"  # 02:30+01:00 (fold=1)
+                "T_FB_0230_F1,02:40:00,02:40:00,ST_2,2\n"
+                "T_FB_0330,03:30:00,03:30:00,ST_1,1\n"  # 03:30+01:00
+                "T_FB_0330,03:40:00,03:40:00,ST_2,2\n"
+            ),
+        }
+    )
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=zip_data))
+    try:
+        # 1) Spring-forward: start_time="00:30", end_time=None -> exact 2 real hours = "03:30" (+02:00)
+        ep_sp1 = await engine.stop_ephemeris("atm", "ST_1", date="2026-03-29", start_time="00:30", end_time=None)
+        assert ep_sp1["window"] == {"start_time": "00:30", "end_time": "03:30", "cross_midnight": False}
+        assert [d["trip_id"] for d in ep_sp1["departures"]] == ["T_SP_0030", "T_SP_0130", "T_SP_0315"]
+
+        # 2) Spring-forward: start_time="01:30", end_time=None -> exact 2 real hours = "04:30" (+02:00)
+        ep_sp2 = await engine.stop_ephemeris("atm", "ST_1", date="2026-03-29", start_time="01:30", end_time=None)
+        assert ep_sp2["window"] == {"start_time": "01:30", "end_time": "04:30", "cross_midnight": False}
+        assert [d["trip_id"] for d in ep_sp2["departures"]] == ["T_SP_0130", "T_SP_0315", "T_SP_0345", "T_SP_0430"]
+
+        # 3) Fall-back fold=1: now = 02:15+01:00 (fold=1), start_time=None, end_time=None
+        #    Must preserve fold=1 so it excludes past 02:30+02:00 (fold=0) and returns 02:30+01:00 + 03:30+01:00
+        fixed_fb_fold1 = datetime(2026, 10, 25, 2, 15, 0, tzinfo=ROME_TZ, fold=1)
+        monkeypatch.setattr("tpl_lombardia_mcp.gtfs.rome_now", lambda: fixed_fb_fold1)
+        ep_fb1 = await engine.stop_ephemeris("atm", "ST_1")
+        assert ep_fb1["window"] == {"start_time": "02:15", "end_time": "04:15", "cross_midnight": False}
+        assert [d["trip_id"] for d in ep_fb1["departures"]] == ["T_FB_0230_F1", "T_FB_0330"]
+
+        # 4) Fall-back fold=0: now = 01:30+02:00 (fold=0), start_time=None, end_time=None
+        #    2 real elapsed hours = 02:30+01:00 (includes both 02:30 folds, excludes 03:30+01:00)
+        fixed_fb_fold0 = datetime(2026, 10, 25, 1, 30, 0, tzinfo=ROME_TZ, fold=0)
+        monkeypatch.setattr("tpl_lombardia_mcp.gtfs.rome_now", lambda: fixed_fb_fold0)
+        ep_fb0 = await engine.stop_ephemeris("atm", "ST_1")
+        assert ep_fb0["window"] == {"start_time": "01:30", "end_time": "02:30", "cross_midnight": False}
+        assert [d["trip_id"] for d in ep_fb0["departures"]] == ["T_FB_0130", "T_FB_0230_F0", "T_FB_0230_F1"]
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_case_insensitive_zip_members_and_duplicate_preference(tmp_path: Path) -> None:
+    # 1) Uppercase GTFS filenames inside ZIP work cleanly and ignore lowercase __macosx
+    upper_zip = _make_zip_bytes(
+        {
+            "STOPS.TXT": "stop_id,stop_code,stop_name,stop_lat,stop_lon\nS1,10,Stazione Upper,45.5,9.1\n",
+            "ROUTES.TXT": "route_id,route_short_name,route_long_name,route_type\nR1,5,Linea 5,3\n",
+            "TRIPS.TXT": "route_id,service_id,trip_id,trip_headsign\nR1,SV1,T1,Centro\n",
+            "STOP_TIMES.TXT": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:15:00,08:15:00,S1,1\n"
+            ),
+            "CALENDAR_DATES.TXT": "service_id,date,exception_type\nSV1,20261224,1\n",
+            "__macosx/STOPS.TXT": "garbage",
+        }
+    )
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=upper_zip))
+    try:
+        ep = await engine.stop_ephemeris("atm", "S1", date="2026-12-24", start_time="08:00", end_time="09:00")
+        assert ep["stop"]["stop_name"] == "Stazione Upper"
+        assert ep["count"] == 1
+        assert ep["departures"][0]["route_short_name"] == "5"
+    finally:
+        await http.aclose()
+
+    # 2) Duplicate preference: exact lowercase beats uppercase at same depth; shallower depth beats deeper
+    dup_zip = _make_zip_bytes(
+        {
+            "STOPS.TXT": "upper root",
+            "stops.txt": "lower root",
+            "sub/routes.txt": "lower sub",
+            "ROUTES.TXT": "upper root",
+            "__macosx/trips.txt": "ignored",
+            "a/b/trips.txt": "too deep",
+        }
+    )
+    with zipfile.ZipFile(io.BytesIO(dup_zip), "r") as zf:
+        selected = _select_whitelisted_members(zf)
+        assert selected["stops.txt"].filename == "stops.txt"
+        assert selected["routes.txt"].filename == "ROUTES.TXT"
+        assert "trips.txt" not in selected
+
+
+@pytest.mark.asyncio
+async def test_search_strict_proximity_scoping_and_default_radius(tmp_path: Path) -> None:
+    zip_data = _sample_atm_like_zip()
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=zip_data))
+    try:
+        # radius_km without coords -> ValueError
+        with pytest.raises(ValueError, match="radius_km requires both lat and lon"):
+            await engine.search("atm", kind="stops", radius_km=1.0)
+
+        # kind="routes" with lat/lon or radius_km -> ValueError
+        with pytest.raises(ValueError, match="applies only when kind='stops'"):
+            await engine.search("atm", kind="routes", lat=45.4642, lon=9.1900)
+        with pytest.raises(ValueError, match="applies only when kind='stops'"):
+            await engine.search("atm", kind="routes", radius_km=1.0)
+        with pytest.raises(ValueError, match="applies only when kind='stops'"):
+            await engine.search("atm", kind="routes", lat=45.4642, lon=9.1900, radius_km=1.0)
+
+        # Invalid radius_km still fails validation first even for kind="routes"
+        with pytest.raises(ValueError, match="radius_km must be > 0"):
+            await engine.search("atm", kind="routes", radius_km=0.0)
+
+        # kind="stops" with coords and radius_km=None defaults to 1.0 km
+        res = await engine.search("atm", kind="stops", lat=45.4642, lon=9.1900)
+        assert [s["stop_id"] for s in res["results"]] == ["ST_DUOMO"]
+        assert res["results"][0]["distance_km"] == 0.0
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ephemeris_integer_stop_and_route_short_name_and_bool_rejected(tmp_path: Path) -> None:
+    zip_data = _make_zip_bytes(
+        {
+            "stops.txt": (
+                "stop_id,stop_code,stop_name,stop_lat,stop_lon,location_type\n"
+                "10001,10001,Piazzale Lotto,45.4795,9.1432,0\n"
+                "10002,10002,Viale Serra,45.4850,9.1490,0\n"
+            ),
+            "routes.txt": (
+                "route_id,route_short_name,route_long_name,route_type\n"
+                "R90,90,Circolare Destra,11\n"
+                "R91,91,Circolare Sinistra,11\n"
+            ),
+            "calendar.txt": (
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "ALL,1,1,1,1,1,1,1,20261201,20261231\n"
+            ),
+            "trips.txt": ("route_id,service_id,trip_id,trip_headsign\nR90,ALL,T90,Lodi M3\nR91,ALL,T91,Lotto M1 M5\n"),
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "T90,08:10:00,08:10:00,10001,1\n"
+                "T90,08:15:00,08:15:00,10002,2\n"
+                "T91,08:12:00,08:12:00,10001,1\n"
+                "T91,08:17:00,08:17:00,10002,2\n"
+            ),
+        }
+    )
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=zip_data))
+    try:
+        ep = await engine.stop_ephemeris(
+            "atm",
+            10001,
+            date="2026-12-18",
+            start_time="08:00",
+            end_time="09:00",
+            route_short_name=90,
+        )
+        assert ep["stop"]["stop_id"] == "10001"
+        assert ep["route_filter"] == "90"
+        assert ep["count"] == 1
+        assert ep["departures"][0]["trip_id"] == "T90"
+
+        for bad_bool in (True, False):
+            with pytest.raises(ValueError, match="not a boolean"):
+                await engine.stop_ephemeris("atm", bad_bool)
+            with pytest.raises(ValueError, match="not a boolean"):
+                await engine.stop_ephemeris("atm", 10001, route_short_name=bad_bool)
+
+        with pytest.raises(ValueError, match="route_short_name must be a string or integer"):
+            await engine.stop_ephemeris("atm", 10001, route_short_name=3.14)  # type: ignore[arg-type]
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_uncovered_branches_route_types_minimal_zip_feed_info_checked_at_and_haversine(
+    tmp_path: Path,
+) -> None:
+    # 1) route_type_label extended ranges and unknown/None
+    assert route_type_label(None) == "unknown"
+    assert route_type_label(150) == "rail"
+    assert route_type_label(250) == "coach"
+    assert route_type_label(450) == "urban_rail"
+    assert route_type_label(750) == "bus"
+    assert route_type_label(850) == "trolleybus"
+    assert route_type_label(950) == "tram"
+    assert route_type_label(1050) == "ferry"
+    assert route_type_label(1250) == "ferry"
+    assert route_type_label(1350) == "aerial_lift"
+    assert route_type_label(1450) == "funicular"
+    assert route_type_label(9999) == "unknown"
+
+    # 2) Missing required stops.txt or routes.txt raises UpstreamError
+    for incomplete in (
+        {"stops.txt": "stop_id,stop_name\nS1,A\n"},
+        {"routes.txt": "route_id,route_short_name\nR1,1\n"},
+    ):
+        incomplete_zip = _make_zip_bytes(incomplete)
+        eng_inc, http_inc = _make_engine(
+            tmp_path / f"inc_{len(incomplete)}_{next(iter(incomplete))}",
+            lambda req, data=incomplete_zip: httpx.Response(200, content=data),
+        )
+        try:
+            with pytest.raises(UpstreamError, match=r"missing required stops\.txt or routes\.txt"):
+                await eng_inc.ensure_feed("atm")
+        finally:
+            await http_inc.aclose()
+
+    # 3) Absent trips.txt/stop_times.txt + feed_info.txt date fallback + Haversine bounding-box corner exclusion
+    # Center at (45.0, 9.0), radius_km=1.0 -> lat_delta ~0.00904, lon_delta ~0.01270.
+    # Corner at (+0.008, +0.011) is inside bounding box but ~1.24 km away (> 1.0 km Haversine)!
+    minimal_zip = _make_zip_bytes(
+        {
+            "stops.txt": (
+                "stop_id,stop_name,stop_lat,stop_lon,location_type\n"
+                "ST_CENTER,Center,45.0000,9.0000,0\n"
+                "ST_CORNER,Box Corner,45.0080,9.0110,0\n"
+            ),
+            "routes.txt": "route_id,route_short_name,route_long_name,route_type\nR1,1,Line 1,3\n",
+            "feed_info.txt": (
+                "feed_publisher_name,feed_start_date,feed_end_date,feed_version\nTestPub,20260101,20261231,1.0\n"
+            ),
+        }
+    )
+    engine, http = _make_engine(tmp_path / "minimal", lambda req: httpx.Response(200, content=minimal_zip))
+    try:
+        meta = await engine.ensure_feed("atm")
+        assert meta["trips_count"] == 0
+        assert meta["min_date"] == "20260101"
+        assert meta["max_date"] == "20261231"
+
+        # Haversine excludes ST_CORNER despite being inside SQL bounding box
+        geo = await engine.search("atm", kind="stops", lat=45.0, lon=9.0, radius_km=1.0)
+        assert [s["stop_id"] for s in geo["results"]] == ["ST_CENTER"]
+
+        # _is_fresh edge cases: blank checked_at, malformed checked_at, naive checked_at (assumed UTC)
+        assert engine._is_fresh({"schema_version": "2", "checked_at": ""}) is False
+        assert engine._is_fresh({"schema_version": "2", "checked_at": "not-an-iso-ts"}) is False
+        naive_recent = datetime.now(UTC).replace(tzinfo=None).isoformat()
+        assert engine._is_fresh({"schema_version": "2", "checked_at": naive_recent}) is True
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_search_rejects_non_str_query_upfront_without_io(tmp_path: Path) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    engine, http = _make_engine(tmp_path, handler)
+    try:
+        for bad_query in (123, True, ["Duomo"], {"q": "Duomo"}):
+            with pytest.raises(ValueError, match="query must be a string or None"):
+                await engine.search("atm", query=bad_query)  # type: ignore[arg-type]
+        assert calls == 0
+    finally:
+        await http.aclose()

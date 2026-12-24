@@ -137,6 +137,18 @@ class TestHtmlAndRssParsers:
         status = parse_atm_metro_status(html_doc)
         assert status["M1"] == "Servizio regolare"
 
+    def test_parse_atm_metro_status_void_input_with_other_line_id_does_not_terminate_active(self) -> None:
+        html_doc = (
+            '<div id="M1_Stato">'
+            '<input id="ctl00_M2_Stato" type="hidden" value="ignored">'
+            "Regolare"
+            "</div>"
+            '<span id="M2_Stato">Rallentamenti</span>'
+        )
+        status = parse_atm_metro_status(html_doc)
+        assert status["M1"] == "Regolare"
+        assert status["M2"] == "Rallentamenti"
+
     def test_parse_rss_with_custom_linea_tags_and_parse_error(self) -> None:
         xml_doc = """<?xml version="1.0" encoding="UTF-8"?>
         <rss version="2.0"><channel>
@@ -263,6 +275,72 @@ class TestHtmlAndRssParsers:
             "link": "https://example.it/atom/2",
             "pub_date": "2026-12-24T09:00:00Z",
         }
+
+        # 5. Atom <summary type="xhtml"> strips namespaced <ns0:script> and separates <ns0:p>
+        atom_xhtml = """<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <title>M1 Closure</title>
+            <summary type="xhtml">
+              <div xmlns="http://www.w3.org/1999/xhtml">
+                <p>Metro M1 closed</p><p>Use bus M1S</p><script>bad()</script>
+              </div>
+            </summary>
+            <link href="https://example.it/atom/xhtml"/>
+          </entry>
+        </feed>
+        """
+        xhtml_items = parse_rss(atom_xhtml, source="test:atom-xhtml")
+        assert len(xhtml_items) == 1
+        assert xhtml_items[0]["description"] == "Metro M1 closed Use bus M1S"
+        assert "bad()" not in xhtml_items[0]["description"]
+
+        # 6. Empty/whitespace RSS XML raises UpstreamError
+        with pytest.raises(UpstreamError, match="Empty RSS XML response") as exc_empty:
+            parse_rss("   \n\t  ", source="test:empty")
+        assert exc_empty.value.source == "test:empty"
+
+    def test_parse_rss_skips_blank_stubs_supports_content_encoded_and_guid_permalink(self) -> None:
+        xml_doc = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+          <channel>
+            <item>
+              <pubDate>Thu, 24 Dec 2026 08:00:00 +0100</pubDate>
+              <guid isPermaLink="false">urn:stub:blank</guid>
+            </item>
+            <item>
+              <title>Only Content Encoded</title>
+              <description></description>
+              <content:encoded><![CDATA[<p>Full body</p><p>Second line</p>]]></content:encoded>
+              <guid>https://example.it/posts/1</guid>
+            </item>
+            <item>
+              <title>Description Wins Over Encoded</title>
+              <content:encoded><![CDATA[<p>Fallback body</p>]]></content:encoded>
+              <description>Primary summary</description>
+              <guid isPermaLink="false">https://example.it/not-a-permalink</guid>
+            </item>
+            <item>
+              <title>Non HTTP Guid Ignored</title>
+              <content:encoded>Body</content:encoded>
+              <guid isPermaLink="true">urn:uuid:12345</guid>
+            </item>
+          </channel>
+        </rss>
+        """
+        items = parse_rss(xml_doc, source="test:rss-enhancements", limit=3)
+        assert len(items) == 3
+        assert items[0]["title"] == "Only Content Encoded"
+        assert items[0]["description"] == "Full body Second line"
+        assert items[0]["link"] == "https://example.it/posts/1"
+
+        assert items[1]["title"] == "Description Wins Over Encoded"
+        assert items[1]["description"] == "Primary summary"
+        assert items[1]["link"] == ""
+
+        assert items[2]["title"] == "Non HTTP Guid Ignored"
+        assert items[2]["description"] == "Body"
+        assert items[2]["link"] == ""
 
     def test_parse_rss_pub_date_rfc2822_iso8601_and_extreme_year(self) -> None:
         ts_rfc = _parse_rss_pub_date("Thu, 24 Dec 2026 10:30:00 +0100")
@@ -413,6 +491,41 @@ class TestAlertsClient:
             assert len(res_bad["errors"]) == 1
             assert res_bad["errors"][0]["source"] == "atm:alert"
 
+    async def test_get_atm_status_list_alert_payload_and_rss_parse_error(self, tmp_path: Path) -> None:
+        alert_body: list[Any] = [
+            [
+                {"id": 0, "alert_title": "", "alert_text": ""},
+                {"id": 99, "alert_title": "<b>Sciopero</b>", "alert_text": "<p>Venerdì</p>"},
+                "ignored-non-mapping",
+            ]
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "alert.atm.it" in url:
+                return httpx.Response(200, json=alert_body[0])
+            if "default.aspx" in url:
+                return httpx.Response(200, text='<span id="M1_Stato">Regolare</span>')
+            if "PublishingRSS.aspx" in url:
+                return httpx.Response(200, text="<rss><broken>")
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = AlertsClient(HttpClient(_make_config(tmp_path), client=raw))
+            res = await client.get_atm_status(lang="it")
+            assert res["metro_status"]["M1"] == "Regolare"
+            assert res["service_alert"] == [{"id": 99, "alert_title": "Sciopero", "alert_text": "Venerdì"}]
+            assert res["infomobility_news"] == []
+            assert len(res["errors"]) == 1
+            assert res["errors"][0]["source"] == "atm:rss"
+
+        # List containing only empty alert stubs normalizes to None
+        alert_body[0] = [{"id": 0, "alert_title": "", "alert_text": ""}]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = AlertsClient(HttpClient(_make_config(tmp_path / "empty_list"), client=raw))
+            res_empty = await client.get_atm_status(lang="it")
+            assert res_empty["service_alert"] is None
+
     async def test_get_autoguidovie_alerts_partial_failure_and_area_validation(self, tmp_path: Path) -> None:
         assert len(AUTOGUIDOVIE_RSS_FEEDS) == 6
 
@@ -436,6 +549,8 @@ class TestAlertsClient:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
             client = AlertsClient(HttpClient(_make_config(tmp_path), client=raw))
             res = await client.get_autoguidovie_alerts(areas=["cremona", "crema"], limit=10)
+            assert res["count"] == 1
+            assert res["total_matched"] == 1
             assert len(res["alerts"]) == 1
             assert res["alerts"][0]["area"] == "cremona"
             assert res["alerts"][0]["lines"] == ["K301"]
@@ -447,6 +562,12 @@ class TestAlertsClient:
 
             with pytest.raises(ValueError, match="areas must not be empty"):
                 await client.get_autoguidovie_alerts(areas=[])
+
+            with pytest.raises(ValueError, match="list of strings"):
+                await client.get_autoguidovie_alerts(areas="cremona")  # type: ignore[arg-type]
+
+            with pytest.raises(ValueError, match="list of strings"):
+                await client.get_autoguidovie_alerts(areas=b"cremona")  # type: ignore[arg-type]
 
     async def test_get_autoguidovie_alerts_normalizes_concatenated_cdata_labels(self, tmp_path: Path) -> None:
         xml_doc = (
@@ -643,7 +764,8 @@ class TestAlertsClient:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
             client = AlertsClient(HttpClient(_make_config(tmp_path), client=raw))
             res = await client.get_navigazione_laghi_alerts(limit=1)
-            assert res["total_matched"] == 1
+            assert res["count"] == 1
+            assert res["total_matched"] == 2
             assert len(res["alerts"]) == 1
             alert = res["alerts"][0]
             assert alert["id"] == 902
@@ -751,6 +873,10 @@ class TestAlertsClient:
                 await client.get_lombardia_alerts(sources=[])
             with pytest.raises(ValueError, match="Unknown alert source"):
                 await client.get_lombardia_alerts(sources=["invalid_source"])
+            with pytest.raises(ValueError, match="list of strings"):
+                await client.get_lombardia_alerts(sources="atm")  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="list of strings"):
+                await client.get_lombardia_alerts(sources=b"atm")  # type: ignore[arg-type]
             assert http_calls == 0
             assert trenord_kwargs == {}
 
