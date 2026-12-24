@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from datetime import datetime
 from typing import Any
@@ -20,7 +21,7 @@ LEFRECCE_BASE = "https://www.lefrecce.it/Channels.Website.BFF.WEB/website"
 _ENGLISH_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _ENGLISH_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-_STATION_CODE_RE = re.compile(r"^S\d{4,6}$", re.IGNORECASE)
+_STATION_CODE_RE = re.compile(r"^S\d{4,6}$", re.IGNORECASE | re.ASCII)
 _MERGED_STATIONS_CACHE_KEY = "rail:lombardia_merged_stations"
 _TRENORD_DIRETTRICI_CACHE_KEY = "rail:trenord_direttrici"
 _MERGED_STATIONS_TTL = 21600.0  # 6 hours
@@ -244,7 +245,8 @@ class RailClient:
         for item in vt_list or []:
             if not isinstance(item, dict):
                 continue
-            localita = item.get("localita") if isinstance(item.get("localita"), dict) else {}
+            raw_localita = item.get("localita")
+            localita: dict[str, Any] = raw_localita if isinstance(raw_localita, dict) else {}
             code = (clean_str(item.get("codiceStazione")) or clean_str(localita.get("id")) or "").upper()
             if not code:
                 continue
@@ -394,7 +396,8 @@ class RailClient:
         source = registry_source
 
         if not matches:
-            fallback_cache_key = f"rail:cerca_stazione:{quote(cleaned, safe='')}"
+            normalized_key = " ".join(cleaned.casefold().split())
+            fallback_cache_key = f"rail:cerca_stazione:{normalized_key}"
             fallback_data = self._http.cache.get(fallback_cache_key)
             from_cache = fallback_data is not None
             if not from_cache:
@@ -543,7 +546,9 @@ class RailClient:
             )
 
         trains: list[dict[str, Any]] = []
-        for item in raw_board[:capped_limit]:
+        for item in raw_board:
+            if len(trains) >= capped_limit:
+                break
             if not isinstance(item, dict):
                 continue
             provvedimento = to_int(item.get("provvedimento"))
@@ -565,7 +570,7 @@ class RailClient:
                     peer_key: peer_val,
                     "origin_id": clean_str(item.get("codOrigine")),
                     "scheduled_time": scheduled,
-                    "delay_minutes": item.get("ritardo"),
+                    "delay_minutes": to_int(item.get("ritardo")),
                     "planned_platform": planned_plat,
                     "actual_platform": actual_plat,
                     "running": bool(item.get("circolante", False)),
@@ -596,7 +601,14 @@ class RailClient:
         origin_station_id: str | None = None,
     ) -> dict[str, Any]:
         """Track a live train by number using ViaggiaTreno autocomplete and andamentoTreno."""
-        num = str(train_number).strip()
+        if isinstance(train_number, bool) or not isinstance(train_number, (str, int)):
+            raise ValueError(f"train_number must be a non-empty string or positive integer, got {train_number!r}.")
+        if isinstance(train_number, int):
+            if train_number <= 0:
+                raise ValueError(f"train_number must be positive, got {train_number!r}.")
+            num = str(train_number)
+        else:
+            num = train_number.strip()
         if not num:
             raise ValueError("train_number must not be empty.")
 
@@ -698,10 +710,10 @@ class RailClient:
                         "stop_type": clean_str(stop.get("tipoFermata")),
                         "scheduled_arrival": _epoch_ms_to_hhmm(stop.get("arrivo_teorico")),
                         "actual_arrival": _epoch_ms_to_hhmm(stop.get("arrivoReale")),
-                        "arrival_delay": stop.get("ritardoArrivo"),
+                        "arrival_delay": to_int(stop.get("ritardoArrivo")),
                         "scheduled_departure": _epoch_ms_to_hhmm(stop.get("partenza_teorica")),
                         "actual_departure": _epoch_ms_to_hhmm(stop.get("partenzaReale")),
-                        "departure_delay": stop.get("ritardoPartenza"),
+                        "departure_delay": to_int(stop.get("ritardoPartenza")),
                         "planned_platform": planned_plat,
                         "actual_platform": actual_plat,
                     }
@@ -720,7 +732,7 @@ class RailClient:
             "scheduled_departure": clean_str(data.get("compOrarioPartenza"))
             or _epoch_ms_to_hhmm(data.get("orarioPartenza")),
             "scheduled_arrival": clean_str(data.get("compOrarioArrivo")) or _epoch_ms_to_hhmm(data.get("orarioArrivo")),
-            "delay_minutes": data.get("ritardo"),
+            "delay_minutes": to_int(data.get("ritardo")),
             "running": bool(data.get("circolante", False)),
             "not_departed": bool(data.get("nonPartito", False)),
             "cancelled": provvedimento in (1, 3),
@@ -740,7 +752,8 @@ class RailClient:
         if cleaned.isascii() and cleaned.isdigit():
             return {"id": int(cleaned), "name": cleaned}
 
-        cache_key = f"rail:lefrecce_loc:{cleaned.casefold()}"
+        normalized_key = " ".join(cleaned.casefold().split())
+        cache_key = f"rail:lefrecce_loc:{normalized_key}"
         results = self._http.cache.get(cache_key)
         from_cache = results is not None
         if not from_cache:
@@ -807,8 +820,8 @@ class RailClient:
         limit: int = 5,
     ) -> dict[str, Any]:
         """Plan rail itineraries & fares using LeFrecce BFF (covers Trenitalia + Trenord)."""
-        if isinstance(adults, bool) or adults < 1:
-            raise ValueError("adults must be >= 1.")
+        if isinstance(adults, bool) or not isinstance(adults, int) or adults < 1:
+            raise ValueError("adults must be an integer >= 1.")
         capped_limit = clamp_limit(limit, default=5, max_limit=20)
         departure_dt = parse_rome_datetime(date, time, now=rome_now().replace(second=0, microsecond=0))
         departure_iso = _format_lefrecce_iso(departure_dt)
@@ -847,18 +860,24 @@ class RailClient:
                 message="Unexpected non-object payload from LeFrecce /ticket/solutions.",
             )
 
-        raw_solutions = data.get("solutions") if isinstance(data.get("solutions"), list) else []
+        solutions_val = data.get("solutions")
+        raw_solutions: list[Any] = solutions_val if isinstance(solutions_val, list) else []
         itineraries: list[dict[str, Any]] = []
-        for entry in raw_solutions[:capped_limit]:
+        for entry in raw_solutions:
+            if len(itineraries) >= capped_limit:
+                break
             if not isinstance(entry, dict):
                 continue
-            sol = entry.get("solution") if isinstance(entry.get("solution"), dict) else entry
-            nodes = sol.get("nodes") if isinstance(sol.get("nodes"), list) else []
+            sol_val = entry.get("solution")
+            sol: dict[str, Any] = sol_val if isinstance(sol_val, dict) else entry
+            nodes_val = sol.get("nodes")
+            nodes: list[Any] = nodes_val if isinstance(nodes_val, list) else []
             legs: list[dict[str, Any]] = []
             for node in nodes:
                 if not isinstance(node, dict):
                     continue
-                train = node.get("train") if isinstance(node.get("train"), dict) else {}
+                train_val = node.get("train")
+                train: dict[str, Any] = train_val if isinstance(train_val, dict) else {}
                 legs.append(
                     {
                         "origin": clean_str(node.get("origin")) or "",
@@ -872,7 +891,8 @@ class RailClient:
                     }
                 )
 
-            price_obj = sol.get("price") if isinstance(sol.get("price"), dict) else None
+            price_val = sol.get("price")
+            price_obj: dict[str, Any] | None = price_val if isinstance(price_val, dict) else None
             price: dict[str, Any] | None = None
             if price_obj and not price_obj.get("hideAmount") and price_obj.get("amount") is not None:
                 price = {
@@ -910,10 +930,20 @@ class RailClient:
         alerts_only: bool = False,
         news_limit: int = 3,
     ) -> dict[str, Any]:
-        """Fetch live status, severity, and news across all Trenord direttrici (DC-R2 contract)."""
-        if isinstance(news_limit, bool):
-            raise ValueError(f"news_limit must be an integer, got boolean {news_limit!r}.")
-        capped_news = max(0, min(int(news_limit), 100))
+        """Fetch live status, severity, and news across all Trenord direttrici."""
+        raw_news_limit: Any = news_limit
+        if isinstance(raw_news_limit, bool) or raw_news_limit is None:
+            raise ValueError(f"news_limit must be an integer, got {news_limit!r}.")
+        if isinstance(raw_news_limit, float):
+            if not math.isfinite(raw_news_limit) or not raw_news_limit.is_integer():
+                raise ValueError(f"news_limit must be an integer, got {news_limit!r}.")
+            parsed_news_limit = int(raw_news_limit)
+        else:
+            try:
+                parsed_news_limit = int(raw_news_limit)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid news_limit value: {news_limit!r}.") from exc
+        capped_news = max(0, min(parsed_news_limit, 100))
 
         raw = self._http.cache.get(_TRENORD_DIRETTRICI_CACHE_KEY)
         from_cache = raw is not None
@@ -932,9 +962,9 @@ class RailClient:
         if not from_cache:
             self._http.cache.set(_TRENORD_DIRETTRICI_CACHE_KEY, raw, 120.0)
 
-        has_query = bool(query and query.strip())
-        q_fold = fold_text(query) if has_query else ""
-        if has_query and not q_fold:
+        cleaned_query = query.strip() if query else ""
+        q_fold = fold_text(cleaned_query) if cleaned_query else ""
+        if cleaned_query and not q_fold:
             return {
                 "source": "trenord",
                 "count": 0,
@@ -960,9 +990,12 @@ class RailClient:
             ):
                 continue
 
-            raw_news = entry.get("news") if isinstance(entry.get("news"), list) else []
+            news_val = entry.get("news")
+            raw_news: list[Any] = news_val if isinstance(news_val, list) else []
             news_items: list[dict[str, str]] = []
-            for n in raw_news[:capped_news]:
+            for n in raw_news:
+                if len(news_items) >= capped_news:
+                    break
                 if not isinstance(n, dict):
                     continue
                 title = strip_html(clean_str(n.get("title")) or clean_str(n.get("severity_description")))

@@ -15,10 +15,10 @@ from .http_client import UpstreamError, rome_now
 _BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
 _BOOL_FALSE = frozenset({"0", "false", "no", "off", ""})
 
-_ISO_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
-_IT_DATE_RE = re.compile(r"(\d{2})/(\d{2})/(\d{4})")
-_COMPACT_DATE_RE = re.compile(r"(\d{4})(\d{2})(\d{2})")
-_TIME_HMS_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_ISO_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})", re.ASCII)
+_IT_DATE_RE = re.compile(r"(\d{2})/(\d{2})/(\d{4})", re.ASCII)
+_COMPACT_DATE_RE = re.compile(r"(\d{4})(\d{2})(\d{2})", re.ASCII)
+_TIME_HMS_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", re.ASCII)
 
 _WS_RE = re.compile(r"\s+")
 _SKIP_TAGS = frozenset({"script", "style"})
@@ -170,16 +170,24 @@ def to_bool(val: Any, *, default: bool = False) -> bool:
 
 def clamp_limit(limit: int | None, *, default: int = 20, max_limit: int = 100) -> int:
     """Validate and clamp a limit integer to ``[1, max_limit]``."""
-    if max_limit < 1:
-        raise ValueError(f"max_limit must be >= 1, got {max_limit}.")
+    if isinstance(max_limit, bool) or not isinstance(max_limit, int) or max_limit < 1:
+        raise ValueError(f"max_limit must be >= 1, got {max_limit!r}.")
     if limit is None:
         return max(1, min(default, max_limit))
     if isinstance(limit, bool):
         raise ValueError(f"limit must be an integer, got boolean {limit!r}.")
-    try:
-        val = int(limit)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"Invalid limit value: {limit!r}.") from exc
+    if isinstance(limit, int):
+        val = limit
+    elif isinstance(limit, str):
+        cleaned = limit.strip()
+        if not cleaned or not cleaned.isascii():
+            raise ValueError(f"Invalid limit value: {limit!r}.")
+        try:
+            val = int(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid limit value: {limit!r}.") from exc
+    else:
+        raise ValueError(f"Invalid limit value: {limit!r}.")
     return max(1, min(val, max_limit))
 
 
@@ -261,6 +269,9 @@ def parse_date_rome(date_str: str | None, *, accept_compact_ymd: bool = False) -
     else:
         expected = "YYYY-MM-DD, DD/MM/YYYY, or YYYYMMDD" if accept_compact_ymd else "YYYY-MM-DD or DD/MM/YYYY"
         raise ValueError(f"Invalid date format {date_str!r}. Expected {expected}.")
+
+    if not (1900 <= year <= 9998):
+        raise ValueError(f"Date year must be between 1900 and 9998, got {date_str!r}.")
 
     try:
         return date(year, month, day)

@@ -10,6 +10,8 @@ import httpx
 import pytest
 
 from tpl_lombardia_mcp.alerts import (
+    ATM_HOME_URL,
+    ATM_HOME_URL_EN,
     AUTOGUIDOVIE_RSS_FEEDS,
     AlertsClient,
     _parse_rss_pub_date,
@@ -114,6 +116,27 @@ class TestHtmlAndRssParsers:
         assert status["M1"] == "Regolare"
         assert status["M5"] == "Regolare"
 
+    def test_parse_atm_metro_status_html5_omitted_td_different_line_and_block_spacing(self) -> None:
+        html_doc = (
+            '<table><tr><td><span id="ctl00_M1_Stato">Regolare'
+            '<td><span id="ctl00_M2_Stato">Rallentamenti</td></tr></table>'
+            '<span id="M3_Stato">Chiusa<span id="M4_Stato">Servizio regolare</span>'
+            '<div id="M5_Stato"><p>Linea M5</p><div>Good service</div></div>'
+        )
+        status = parse_atm_metro_status(html_doc)
+        assert status == {
+            "M1": "Regolare",
+            "M2": "Rallentamenti",
+            "M3": "Chiusa",
+            "M4": "Servizio regolare",
+            "M5": "Linea M5 Good service",
+        }
+
+    def test_parse_atm_metro_status_nested_table_inside_div(self) -> None:
+        html_doc = '<div id="M1_Stato"><table><tr><td>Servizio</td><td>regolare</td></tr></table></div>'
+        status = parse_atm_metro_status(html_doc)
+        assert status["M1"] == "Servizio regolare"
+
     def test_parse_rss_with_custom_linea_tags_and_parse_error(self) -> None:
         xml_doc = """<?xml version="1.0" encoding="UTF-8"?>
         <rss version="2.0"><channel>
@@ -175,6 +198,71 @@ class TestHtmlAndRssParsers:
         assert items[1]["title"] == "CDATA &lt;ok&gt;"
         assert items[1]["description"] == "Testo & info"
         assert items[1]["pub_date"] == "2026-12-24T09:00:00+01:00"
+
+    def test_parse_rss_rejects_doctype_entity_and_xhtml_and_supports_atom(self) -> None:
+        # 1. Reject <!DOCTYPE and <!ENTITY (case-insensitive)
+        for bad_xml in (
+            '<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY x "y">]><rss><channel></channel></rss>',
+            '<?xml version="1.0"?><!doctype rss><rss><channel></channel></rss>',
+            '<?xml version="1.0"?><!entity x "y"><rss><channel></channel></rss>',
+        ):
+            with pytest.raises(UpstreamError, match="DOCTYPE or ENTITY") as exc_info:
+                parse_rss(bad_xml, source="test:rss")
+            assert exc_info.value.source == "test:rss"
+
+        # 2. Reject XHTML error page root element
+        xhtml_err = '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body>503 Error</body></html>'
+        with pytest.raises(UpstreamError, match="Unexpected XML root element <html>") as exc_info:
+            parse_rss(xhtml_err, source="atm:rss")
+        assert exc_info.value.source == "atm:rss"
+
+        # 3. Accept RDF (RSS 1.0) root element
+        rdf_xml = (
+            '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"'
+            ' xmlns="http://purl.org/rss/1.0/">'
+            "<item><title>RDF Alert</title><description>Details</description>"
+            "<link>https://example.it/rdf/1</link></item>"
+            "</rdf:RDF>"
+        )
+        rdf_items = parse_rss(rdf_xml, source="test:rdf")
+        assert len(rdf_items) == 1
+        assert rdf_items[0]["title"] == "RDF Alert"
+        assert rdf_items[0]["link"] == "https://example.it/rdf/1"
+
+        # 4. Support Atom <feed><entry>
+        atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Transit Feed</title>
+          <entry>
+            <title><b>Metro</b> Maintenance</title>
+            <summary type="html">&lt;p&gt;Night closure on M2&lt;/p&gt;</summary>
+            <link rel="self" href="https://example.it/atom/self/1"/>
+            <link rel="alternate" href="https://example.it/atom/1"/>
+            <updated>2026-12-24T11:00:00Z</updated>
+            <published>2026-12-24T10:00:00Z</published>
+          </entry>
+          <entry>
+            <title>Bus Detour</title>
+            <content type="html">&lt;div&gt;Route 90 diverted&lt;/div&gt;</content>
+            <link href="https://example.it/atom/2"/>
+            <updated>2026-12-24T09:00:00Z</updated>
+          </entry>
+        </feed>
+        """
+        atom_items = parse_rss(atom_xml, source="test:atom", limit=5)
+        assert len(atom_items) == 2
+        assert atom_items[0] == {
+            "title": "Metro Maintenance",
+            "description": "Night closure on M2",
+            "link": "https://example.it/atom/1",
+            "pub_date": "2026-12-24T10:00:00Z",
+        }
+        assert atom_items[1] == {
+            "title": "Bus Detour",
+            "description": "Route 90 diverted",
+            "link": "https://example.it/atom/2",
+            "pub_date": "2026-12-24T09:00:00Z",
+        }
 
     def test_parse_rss_pub_date_rfc2822_iso8601_and_extreme_year(self) -> None:
         ts_rfc = _parse_rss_pub_date("Thu, 24 Dec 2026 10:30:00 +0100")
@@ -277,6 +365,53 @@ class TestAlertsClient:
             assert res_partial["infomobility_news"] == []
             assert len(res_partial["errors"]) == 1
             assert res_partial["errors"][0]["source"] == "atm:rss"
+
+    async def test_get_atm_status_en_fetches_english_homepage_and_records_bad_alert_payload(
+        self, tmp_path: Path
+    ) -> None:
+        seen_urls: list[str] = []
+        alert_body: list[Any] = [{"id": 7, "alert_title": "Strike notice", "alert_text": "Reduced service"}]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            seen_urls.append(url)
+            if url == "https://alert.atm.it/en":
+                return httpx.Response(200, json=alert_body[0])
+            if url == ATM_HOME_URL_EN:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<span id="ctl00_StatusLinee_lb_M1_Stato">Good service</span>'
+                        '<span id="ctl00_StatusLinee_lb_M2_Stato">Good service</span>'
+                        '<span id="ctl00_StatusLinee_lb_M3_Stato">Delays</span>'
+                        '<span id="ctl00_StatusLinee_lb_M4_Stato">Good service</span>'
+                        '<span id="ctl00_StatusLinee_lb_M5_Stato">Good service</span>'
+                    ),
+                )
+            if "PublishingRSS.aspx" in url:
+                return httpx.Response(200, text="<rss><channel></channel></rss>")
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = AlertsClient(HttpClient(_make_config(tmp_path), client=raw))
+            res = await client.get_atm_status(lang="en")
+            assert ATM_HOME_URL_EN in seen_urls
+            assert ATM_HOME_URL not in seen_urls
+            assert res["lang"] == "en"
+            assert res["metro_status"]["M1"] == "Good service"
+            assert res["metro_status"]["M3"] == "Delays"
+            assert res["service_alert"]["alert_title"] == "Strike notice"
+            assert res["errors"] == []
+
+        # Non-mapping, non-list, non-None alert_res records an error in errors[]
+        alert_body[0] = "unexpected-scalar"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = AlertsClient(HttpClient(_make_config(tmp_path / "scalar"), client=raw))
+            res_bad = await client.get_atm_status(lang="en")
+            assert res_bad["service_alert"] is None
+            assert res_bad["metro_status"]["M1"] == "Good service"
+            assert len(res_bad["errors"]) == 1
+            assert res_bad["errors"][0]["source"] == "atm:alert"
 
     async def test_get_autoguidovie_alerts_partial_failure_and_area_validation(self, tmp_path: Path) -> None:
         assert len(AUTOGUIDOVIE_RSS_FEEDS) == 6
@@ -478,6 +613,44 @@ class TestAlertsClient:
             assert alert["excerpt"] == "Corse sospese temporaneamente."
             assert alert["content"] == "Corse sospese."
 
+    async def test_get_navigazione_laghi_leading_non_dicts_and_clean_str_fields(self, tmp_path: Path) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json=[
+                    None,
+                    "not-a-dict",
+                    42,
+                    {
+                        "id": 902,
+                        "date": "2026-12-24T09:00:00",
+                        "link": "https://www.navigazionelaghi.it/avvisi/902",
+                        "title": ["unexpected", "list"],
+                        "excerpt": True,
+                        "content": {"no_rendered": "ignored"},
+                    },
+                    {
+                        "id": 903,
+                        "date": "2026-12-24T10:00:00",
+                        "link": "https://www.navigazionelaghi.it/avvisi/903",
+                        "title": {"rendered": "Secondo avviso"},
+                        "excerpt": {"rendered": "Dettaglio"},
+                        "content": {"rendered": "Corpo"},
+                    },
+                ],
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = AlertsClient(HttpClient(_make_config(tmp_path), client=raw))
+            res = await client.get_navigazione_laghi_alerts(limit=1)
+            assert res["total_matched"] == 1
+            assert len(res["alerts"]) == 1
+            alert = res["alerts"][0]
+            assert alert["id"] == 902
+            assert alert["title"] == ""
+            assert alert["excerpt"] == ""
+            assert alert["content"] == ""
+
     async def test_limit_caps_at_100_across_alert_methods(self, tmp_path: Path) -> None:
         seen_per_page: list[str] = []
         many_rss_items = "".join(
@@ -658,3 +831,26 @@ class TestAlertsClient:
             res_explicit = await client.get_lombardia_alerts(sources=["trenord", "muoversi"])
             assert res_explicit["results"] == {}
             assert {e["source"] for e in res_explicit["errors"]} == {"trenord", "muoversi"}
+
+    async def test_get_lombardia_alerts_sources_dedup_whitespace_and_non_str(self, tmp_path: Path) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "alert.atm.it" in url:
+                return httpx.Response(200, json={})
+            if "default.aspx" in url:
+                return httpx.Response(200, text='<span id="M1_Stato">Regolare</span>')
+            if "PublishingRSS.aspx" in url:
+                return httpx.Response(200, text="<rss><channel></channel></rss>")
+            if "navigazionelaghi.it" in url:
+                return httpx.Response(200, json=[])
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            client = AlertsClient(HttpClient(_make_config(tmp_path), client=raw))
+            res = await client.get_lombardia_alerts(sources=[" ATM ", "atm", " Navigazione_Laghi "])
+            assert res["sources_requested"] == ["atm", "navigazione_laghi"]
+            assert set(res["results"].keys()) == {"atm", "navigazione_laghi"}
+
+            for bad_sources in ([123], [None], ["atm", 456]):
+                with pytest.raises(ValueError, match="Unknown alert source"):
+                    await client.get_lombardia_alerts(sources=bad_sources)  # type: ignore[arg-type]

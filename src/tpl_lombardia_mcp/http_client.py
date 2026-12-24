@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -58,6 +59,8 @@ class TTLCache:
     """Bounded in-memory TTL cache using monotonic time with expired-first and oldest eviction."""
 
     def __init__(self, max_entries: int = 256) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int):
+            raise ValueError(f"max_entries must be an integer, got {max_entries!r}")
         if max_entries < 1:
             raise ValueError(f"max_entries must be >= 1, got {max_entries}")
         self.max_entries = max_entries
@@ -160,17 +163,18 @@ def _is_valid_cache_ttl(cache_ttl: float | None) -> bool:
     return cache_ttl is not None and not isinstance(cache_ttl, bool) and math.isfinite(cache_ttl) and cache_ttl > 0
 
 
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {constant!r} is not allowed.")
+
+
 def _merge_headers(default_ua: str, headers: Mapping[str, str] | None) -> dict[str, str]:
-    merged: dict[str, str] = {}
-    has_ua = False
+    by_lower: dict[str, tuple[str, str]] = {}
     if headers:
         for k, v in headers.items():
-            merged[k] = v
-            if k.lower() == "user-agent":
-                has_ua = True
-    if not has_ua:
-        merged["User-Agent"] = default_ua
-    return merged
+            by_lower[k.lower()] = (k, v)
+    if "user-agent" not in by_lower:
+        by_lower["user-agent"] = ("User-Agent", default_ua)
+    return dict(by_lower.values())
 
 
 def _strip_headers_for_cross_origin_redirect(headers: dict[str, str]) -> dict[str, str]:
@@ -206,9 +210,11 @@ def _check_content_length(response: httpx.Response, max_bytes: int, source: str)
         )
 
 
-def _open_dest_file(dest_path: Path) -> BinaryIO:
+def _open_dest_file(dest_path: Path, opened: list[BinaryIO]) -> BinaryIO:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    return dest_path.open("wb")
+    fh = dest_path.open("wb")
+    opened.append(fh)
+    return fh
 
 
 def _write_chunk(fh: BinaryIO, data: bytes) -> None:
@@ -218,10 +224,12 @@ def _write_chunk(fh: BinaryIO, data: bytes) -> None:
 def _close_and_maybe_unlink(fh: BinaryIO | None, dest_path: Path, *, unlink: bool) -> None:
     try:
         if fh is not None:
-            fh.close()
+            with contextlib.suppress(OSError):
+                fh.close()
     finally:
         if unlink:
-            dest_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                dest_path.unlink(missing_ok=True)
 
 
 class HttpClient:
@@ -350,6 +358,14 @@ class HttpClient:
             status_code = response.status_code
             await response.aclose()
 
+            stripped_location = location.strip()
+            if not stripped_location:
+                raise UpstreamError(
+                    source=source,
+                    message=f"Empty redirect Location header from {request.url}.",
+                    status_code=status_code,
+                )
+
             redirects_followed += 1
             if redirects_followed > MAX_REDIRECTS:
                 raise UpstreamError(
@@ -359,7 +375,7 @@ class HttpClient:
                 )
 
             try:
-                next_url = request.url.join(location.strip())
+                next_url = request.url.join(stripped_location)
             except httpx.InvalidURL as exc:
                 raise UpstreamError(
                     source=source,
@@ -454,8 +470,8 @@ class HttpClient:
 
         raw = await self._read_bounded_bytes(response, source=source, max_bytes=max_bytes)
         try:
-            data = json.loads(raw.decode("utf-8-sig"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            data = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError) as exc:
             raise UpstreamError(
                 source=source,
                 message=f"Failed to decode JSON from {response.url}: {exc}",
@@ -494,8 +510,8 @@ class HttpClient:
 
         raw = await self._read_bounded_bytes(response, source=source, max_bytes=max_bytes)
         try:
-            return json.loads(raw.decode("utf-8-sig"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError) as exc:
             raise UpstreamError(
                 source=source,
                 message=f"Failed to decode JSON from {response.url}: {exc}",
@@ -587,14 +603,13 @@ class HttpClient:
             self._raise_for_status(response, source=source, url=url)
 
         bytes_written = 0
-        wrote_file = False
         completed = False
+        opened: list[BinaryIO] = []
         fh: BinaryIO | None = None
         buf = bytearray()
         try:
             _check_content_length(response, max_bytes, source)
-            fh = await asyncio.to_thread(_open_dest_file, dest_path)
-            wrote_file = True
+            fh = await asyncio.to_thread(_open_dest_file, dest_path, opened)
             async for chunk in response.aiter_bytes():
                 bytes_written += len(chunk)
                 if bytes_written > max_bytes:
@@ -630,10 +645,12 @@ class HttpClient:
             ) from exc
         finally:
             try:
-                if fh is not None or (wrote_file and not completed):
+                active_fh = fh if fh is not None else (opened[0] if (opened and not completed) else None)
+                wrote_file = bool(opened)
+                if active_fh is not None or (wrote_file and not completed):
                     await asyncio.to_thread(
                         _close_and_maybe_unlink,
-                        fh,
+                        active_fh,
                         dest_path,
                         unlink=wrote_file and not completed,
                     )

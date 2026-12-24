@@ -703,3 +703,215 @@ async def test_get_notices_cap_list_root_and_invalid_root(tmp_path: Path) -> Non
         res_min = await client.get_notices(limit=0)
         assert res_min["count"] == 1
         assert calls == 3
+
+
+async def test_r3_blank_location_with_valid_coords_uses_coordinate_label(tmp_path: Path) -> None:
+    captured_tt: dict[str, Any] = {}
+    captured_sol: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        if path == "stopsTimeTables":
+            captured_tt.update(json.loads(request.content.decode()))
+            return httpx.Response(200, json=[])
+        if path == "solutions":
+            captured_sol.update(json.loads(request.content.decode()))
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"Unexpected path: {path}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        tt = await client.get_stop_timetable("   ", lat=45.4642, lon=9.1900)
+        assert tt["stop"] == "Coordinate"
+        assert captured_tt["stop"] == "Coordinate"
+
+        trip = await client.plan_trip(
+            "",
+            "   ",
+            origin_lat=45.4642,
+            origin_lon=9.1900,
+            destination_lat=45.6942,
+            destination_lon=9.6701,
+        )
+        assert trip["origin"] == "Coordinate"
+        assert trip["destination"] == "Coordinate"
+        assert captured_sol["from"] == "Coordinate"
+        assert captured_sol["to"] == "Coordinate"
+
+        # Blank location with partial/invalid coords raises coords ValueError first
+        with pytest.raises(ValueError, match="lat and lon"):
+            await client.get_stop_timetable("", lat=45.4642)
+        with pytest.raises(ValueError, match="lat and lon"):
+            await client.plan_trip("", "Bergamo", origin_lat=45.4642)
+
+        # Blank location with no coords raises empty location ValueError
+        with pytest.raises(ValueError, match="Location query"):
+            await client.get_stop_timetable("   ")
+        with pytest.raises(ValueError, match="Location query"):
+            await client.plan_trip("   ", "Bergamo")
+
+
+async def test_r3_leading_non_dicts_trailing_none_stops_and_line_filtering(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        if path == "searchNearby":
+            return httpx.Response(
+                200,
+                json={
+                    "stops": [
+                        None,
+                        "bad",
+                        {
+                            "id": "100",
+                            "name": "Duomo",
+                            "line": ["M1", None, True, "   ", 15, {"bad": 1}],
+                            "transportClass": "2",
+                            "x": "9.19",
+                            "y": "45.46",
+                        },
+                        {"id": "101", "name": "Cordusio", "line": ["M1"], "transportClass": "2"},
+                    ]
+                },
+            )
+        if path == "stopsArea":
+            return httpx.Response(
+                200,
+                json=[
+                    None,
+                    {"code": "1", "stopArea": "Milano, Duomo", "x": "9.19", "y": "45.46"},
+                    {"code": "2", "stopArea": "Milano, Cordusio", "x": "9.18", "y": "45.46"},
+                ],
+            )
+        if path == "stopsTimeTables":
+            return httpx.Response(
+                200,
+                json=[
+                    None,
+                    "invalid",
+                    {
+                        "time": "14:00",
+                        "line": "19",
+                        "start": "",
+                        "transport": "4",
+                        "principalStops": [
+                            None,
+                            {"time": "14:10", "stop": "Via Monti"},
+                            {"time": "14:30", "stop": "Piazza Castelli"},
+                            {"time": "14:35", "stop": "   "},
+                            None,
+                        ],
+                        "stops": [],
+                    },
+                    {
+                        "time": "14:05",
+                        "line": "14",
+                        "start": "",
+                        "transport": "4",
+                        "principalStops": [None, {"time": "14:10", "stop": ""}],
+                        "stops": [
+                            {"time": "14:10", "stop": "Duomo"},
+                            {"time": "14:40", "stop": "Cimitero Maggiore"},
+                            None,
+                            "bad-stop",
+                        ],
+                    },
+                ],
+            )
+        if path == "solutions":
+            return httpx.Response(
+                200,
+                json=[
+                    None,
+                    {
+                        "departure": "Milano",
+                        "departureTime": "14:00",
+                        "arrival": "Bergamo",
+                        "arrivalTime": "15:00",
+                        "duration": "01:00",
+                        "exchangesNumber": "0",
+                        "sections": [
+                            None,
+                            {
+                                "transport": "1",
+                                "transportDescription": "Treno",
+                                "line": "RE",
+                                "departure": "Milano",
+                                "departureTime": "14:00",
+                                "arrival": "Bergamo",
+                                "arrivalTime": "15:00",
+                                "stops": [None, {"stop": "Pioltello"}, "bad", {"stop": "Treviglio"}],
+                            },
+                        ],
+                    },
+                    {
+                        "departure": "Milano",
+                        "departureTime": "15:00",
+                        "arrival": "Bergamo",
+                        "arrivalTime": "16:00",
+                        "sections": [],
+                    },
+                ],
+            )
+        if path == "info":
+            return httpx.Response(
+                200,
+                json={
+                    "notices": [
+                        None,
+                        "bad",
+                        {"title": "Notice A", "description": "Body A"},
+                        {"title": "Notice B", "description": "Body B"},
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected path: {path}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        nearby = await client.search(kind="nearby", lat=45.46, lon=9.19, limit=1)
+        assert nearby["count"] == 1
+        assert nearby["results"][0]["name"] == "Duomo"
+        assert nearby["results"][0]["lines"] == ["M1", "15"]
+
+        stops = await client.search(query="Duomo", kind="stops", limit=1)
+        assert stops["count"] == 1
+        assert stops["results"][0]["code"] == "1"
+
+        tt1 = await client.get_stop_timetable("Duomo", lat=45.46, lon=9.19, limit=1)
+        assert tt1["count"] == 1
+        assert tt1["departures"][0]["destination"] == "Piazza Castelli"
+
+        tt2 = await client.get_stop_timetable("Duomo", lat=45.46, lon=9.19, limit=2)
+        assert tt2["count"] == 2
+        assert tt2["departures"][1]["destination"] == "Cimitero Maggiore"
+
+        trip = await client.plan_trip(
+            "Milano",
+            "Bergamo",
+            origin_lat=45.46,
+            origin_lon=9.19,
+            destination_lat=45.69,
+            destination_lon=9.67,
+            limit=1,
+        )
+        assert trip["count"] == 1
+        assert trip["itineraries"][0]["legs"][0]["stops_count"] == 2
+
+        notices = await client.get_notices(limit=1)
+        assert notices["count"] == 1
+        assert notices["notices"][0]["title"] == "Notice A"
+
+
+async def test_r3_validate_max_distance_and_bare_string_modes(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Should not have called {request.url}")
+
+    client, _, async_client = _make_muoversi_client(tmp_path, handler)
+    async with async_client:
+        for bad_dist in (1.9, True, False, None, float("nan"), float("inf"), "1.9"):
+            with pytest.raises(ValueError, match="max_distance_m"):
+                await client.search(kind="nearby", lat=45.46, lon=9.19, max_distance_m=bad_dist)  # type: ignore[arg-type]
+
+        for bad_modes in ("train", "", b"train"):
+            with pytest.raises(ValueError, match="modes"):
+                normalize_modes(bad_modes)  # type: ignore[arg-type]

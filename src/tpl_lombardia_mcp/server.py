@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -115,7 +115,7 @@ def create_server(
         resolved_config = config if config is not None else Config.from_env()
 
     @asynccontextmanager
-    async def lifespan(_server: MCPServer[AppContext]) -> AsyncIterator[AppContext]:
+    async def lifespan(_server: MCPServer[AppContext]) -> AsyncGenerator[AppContext, None]:
         if http_client is not None:
             yield _build_app_context(resolved_config, http_client)
         else:
@@ -386,7 +386,7 @@ def create_server(
     @server.tool()
     async def get_train_status(
         ctx: Context[AppContext, Any],
-        train_number: Annotated[str, Field(description="Train number (digits, e.g. '2227' or '9614').")],
+        train_number: Annotated[str | int, Field(description="Train number (digits, e.g. '2227' or 2227).")],
         origin_station_id: Annotated[
             str | None,
             Field(description="Optional ViaggiaTreno origin station S-code to disambiguate duplicate train numbers."),
@@ -479,16 +479,29 @@ def create_server(
         trip_id: Annotated[str | None, Field(description="Optional exact trip_id filter.")] = None,
         lat: Annotated[
             float | None,
-            Field(description="Optional WGS84 latitude for vehicle_positions proximity sorting/filtering (with lon)."),
+            Field(
+                description=(
+                    "Optional WGS84 latitude for vehicle_positions proximity sorting/filtering "
+                    "(with lon; rejected when data_type='trip_updates')."
+                )
+            ),
         ] = None,
         lon: Annotated[
             float | None,
-            Field(description="Optional WGS84 longitude for vehicle_positions proximity sorting/filtering (with lat)."),
+            Field(
+                description=(
+                    "Optional WGS84 longitude for vehicle_positions proximity sorting/filtering "
+                    "(with lat; rejected when data_type='trip_updates')."
+                )
+            ),
         ] = None,
         radius_km: Annotated[
             float | None,
             Field(
-                description="Optional max distance in km (> 0) for vehicle_positions filtering (requires lat and lon)."
+                description=(
+                    "Optional max distance in km (> 0 and <= 500) for vehicle_positions filtering "
+                    "(requires lat and lon; rejected when data_type='trip_updates')."
+                )
             ),
         ] = None,
         limit: Annotated[int, Field(description="Maximum items returned per feed section (1..100).")] = 25,
@@ -551,7 +564,7 @@ def create_server(
         ] = None,
         radius_km: Annotated[
             float,
-            Field(description="Search radius in km (> 0) applied when lat and lon are provided."),
+            Field(description="Search radius in km (> 0 and <= 500) applied when lat and lon are provided."),
         ] = 1.0,
         limit: Annotated[int, Field(description="Maximum number of stations to return (1..100).")] = 15,
     ) -> dict[str, Any]:
@@ -581,7 +594,7 @@ def create_server(
         ] = None,
         lang: Annotated[
             Literal["it", "en"],
-            Field(description="Language for ATM alert banner ('it' or 'en')."),
+            Field(description="Language for ATM alert banner and Metro M1-M5 status ('it' or 'en')."),
         ] = "it",
         limit_per_source: Annotated[
             int,
@@ -627,7 +640,9 @@ def create_server(
         ] = None,
         radius_km: Annotated[
             float,
-            Field(description="Search radius in km (> 0) applied when lat/lon are provided with kind='stops'."),
+            Field(
+                description="Search radius in km (> 0 and <= 500) applied when lat/lon are provided with kind='stops'."
+            ),
         ] = 1.0,
         limit: Annotated[int, Field(description="Maximum matches to return (1..100).")] = 20,
         refresh: Annotated[

@@ -424,7 +424,7 @@ def _build_mock_handler(recorded_urls: list[str] | None = None, *, fail_trenord:
                 200,
                 json={"id": 1, "alert_title": "Avviso ATM", "alert_text": "<p>Orario festivo</p>"},
             )
-        if "atm.it/it/Pagine/default.aspx" in url:
+        if "atm.it/it/Pagine/default.aspx" in url or "atm.it/en/Pages/default.aspx" in url:
             return httpx.Response(200, text=SAMPLE_ATM_HTML)
         if "PublishingRSS.aspx" in url or "autoguidovie.it/rss" in url:
             return httpx.Response(200, text=SAMPLE_RSS_XML)
@@ -947,3 +947,31 @@ async def test_list_coverage_returns_copy_without_mutating_operator_coverage(
         cov["operator_coverage"][0]["operator"] = "MUTATED_JSON"
 
     assert OPERATOR_COVERAGE[0] == original_first
+
+
+@pytest.mark.asyncio
+async def test_get_train_status_accepts_integer_train_number(tmp_path: Path) -> None:
+    async with _open_session(tmp_path) as (session, _http):
+        train = await _call_json(session, "get_train_status", {"train_number": 2227})
+        assert train["train_number"] == "2227"
+        assert train["delay_minutes"] == 3
+        assert len(train["stops"]) == 1
+
+        bad_train = await _call_json(session, "get_train_status", {"train_number": -5})
+        assert bad_train["error"]["source"] == "input"
+        assert "positive" in bad_train["error"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_list_coverage_tolerates_corrupted_sqlite_file(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "atm.sqlite").write_bytes(b"corrupted-not-a-valid-sqlite-header")
+
+    async with _open_session(tmp_path) as (session, _http):
+        cov = await _call_json(session, "list_coverage", {"include_cache_status": True})
+        assert "error" not in cov
+        assert len(cov["gtfs_feeds"]) == 10
+        atm_feed = next(f for f in cov["gtfs_feeds"] if f["feed_id"] == "atm")
+        assert atm_feed["cached"] is False
+        assert atm_feed["stops_count"] is None

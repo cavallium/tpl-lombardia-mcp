@@ -582,8 +582,8 @@ OPERATOR_COVERAGE: list[dict[str, Any]] = [
             "Static GTFS via BusOne requires TPL_LOMBARDIA_ENABLE_BUSONE=1 (personal/non-commercial/NGO); "
             "live tracking and LeFrecce trip planning work natively without BusOne. Note that viaggiatreno.it "
             "occasionally returns Akamai HTTP 403 / rate-limiting on cloud or automated IPs "
-            "(search_rail_stations automatically degrades to Trenord /store-api/stations, while native "
-            "alternatives plan_rail_trip, get_trenord_direttrici, and gtfs_stop_ephemeris('trenord') are unaffected)."
+            "(search_rail_stations automatically degrades to Trenord /store-api/stations, while "
+            "plan_rail_trip via LeFrecce and gtfs_stop_ephemeris('trenitalia') when BusOne is enabled are unaffected)."
         ),
     },
     {

@@ -40,6 +40,9 @@ from tpl_lombardia_mcp.http_client import (
     HttpClient,
     TTLCache,
     UpstreamError,
+    _close_and_maybe_unlink,
+    _merge_headers,
+    _open_dest_file,
     fold_text,
     haversine_km,
     rome_now,
@@ -147,6 +150,7 @@ class TestUtils:
 
     def test_clamp_limit(self) -> None:
         assert clamp_limit(10) == 10
+        assert clamp_limit("15") == 15  # type: ignore[arg-type]
         assert clamp_limit(0) == 1
         assert clamp_limit(-5) == 1
         assert clamp_limit(500, max_limit=100) == 100
@@ -154,10 +158,15 @@ class TestUtils:
         assert clamp_limit(None, default=200, max_limit=50) == 50
         with pytest.raises(ValueError, match="boolean"):
             clamp_limit(True)
-        with pytest.raises(ValueError, match="Invalid limit"):
-            clamp_limit("abc")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="boolean"):
+            clamp_limit(False)
+        for bad_limit in (1.9, 2.0, float("nan"), "1.9", "abc", "\u0661\u0660", [5]):
+            with pytest.raises(ValueError, match="Invalid limit"):
+                clamp_limit(bad_limit)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="max_limit"):
             clamp_limit(10, max_limit=0)
+        with pytest.raises(ValueError, match="max_limit"):
+            clamp_limit(10, max_limit=True)
 
     def test_validate_coords(self) -> None:
         assert validate_coords(None, None) is None
@@ -214,6 +223,8 @@ class TestUtils:
         assert parse_date_rome("2026-12-24") == date(2026, 12, 24)
         assert parse_date_rome("24/12/2026") == date(2026, 12, 24)
         assert parse_date_rome("20261224", accept_compact_ymd=True) == date(2026, 12, 24)
+        assert parse_date_rome("1900-01-01") == date(1900, 1, 1)
+        assert parse_date_rome("9998-12-31") == date(9998, 12, 31)
 
         with pytest.raises(ValueError, match="Invalid date format"):
             parse_date_rome("20261224", accept_compact_ymd=False)
@@ -223,6 +234,16 @@ class TestUtils:
             parse_date_rome("31/04/2026")
         with pytest.raises(ValueError, match="Invalid date format"):
             parse_date_rome("2026/12/24")
+        # Out-of-range years rejected to prevent OverflowError on d_prev/d_next/LMT offsets
+        for out_of_range in ("0001-01-01", "1899-12-31", "9999-12-31", "31/12/9999"):
+            with pytest.raises(ValueError, match="1900 and 9998"):
+                parse_date_rome(out_of_range)
+        # Non-ASCII digits rejected (re.ASCII)
+        for non_ascii_date in ("٢٠٢٦-١٢-٢٤", "٢٤/١٢/٢٠٢٦"):
+            with pytest.raises(ValueError, match="Invalid date format"):
+                parse_date_rome(non_ascii_date)
+        with pytest.raises(ValueError, match="Invalid date format"):
+            parse_date_rome("٢٠٢٦١٢٢٤", accept_compact_ymd=True)
 
     def test_parse_time_hms(self) -> None:
         assert parse_time_hms(None) is None
@@ -242,6 +263,9 @@ class TestUtils:
             parse_time_hms("12:60")
         with pytest.raises(ValueError, match="Invalid time format"):
             parse_time_hms("noon")
+        # Non-ASCII digits rejected (re.ASCII)
+        with pytest.raises(ValueError, match="Invalid time format"):
+            parse_time_hms("٠٩:٣٠")
 
     def test_parse_rome_datetime(self) -> None:
         fixed = datetime(2026, 12, 24, 14, 30, 15, tzinfo=ROME_TZ)
@@ -457,6 +481,11 @@ class TestConfigAndCatalogs:
         trenord_row = next(r for k, r in by_op.items() if k.startswith("Trenord"))
         assert "viaggiatreno.it" in trenord_row["gaps_and_reasons"]
         assert "search_rail_stations" in trenord_row["gaps_and_reasons"]
+        trenitalia_row = next(r for k, r in by_op.items() if k.startswith("Trenitalia"))
+        assert "plan_rail_trip" in trenitalia_row["gaps_and_reasons"]
+        assert "gtfs_stop_ephemeris('trenitalia')" in trenitalia_row["gaps_and_reasons"]
+        assert "get_trenord_direttrici" not in trenitalia_row["gaps_and_reasons"]
+        assert "gtfs_stop_ephemeris('trenord')" not in trenitalia_row["gaps_and_reasons"]
 
 
 class TestTTLCache:
@@ -505,6 +534,9 @@ class TestTTLCache:
     def test_invalid_max_entries_and_non_positive_or_non_finite_ttl(self) -> None:
         with pytest.raises(ValueError, match="max_entries must be >= 1"):
             TTLCache(max_entries=0)
+        for bad_max in (True, False, 1.5, "5"):
+            with pytest.raises(ValueError, match="max_entries must be an integer"):
+                TTLCache(max_entries=bad_max)  # type: ignore[arg-type]
         cache = TTLCache(max_entries=2)
         cache.set("a", 1, ttl_seconds=10.0)
         cache.set("a", 2, ttl_seconds=0.0)
@@ -922,3 +954,81 @@ class TestHttpClient:
             with pytest.raises(OSError, match="No space left on device"):
                 await http.stream_to_file("https://example.it/ok", dest_oserr, source="gtfs")
             assert not dest_oserr.exists()
+
+    async def test_json_rejects_nan_and_infinity_constants(self, tmp_path: Path) -> None:
+        payloads = {
+            "/nan": b'{"v": NaN}',
+            "/inf": b'{"v": Infinity}',
+            "/ninf": b'{"v": -Infinity}',
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=payloads[request.url.path])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
+            for path in payloads:
+                with pytest.raises(UpstreamError, match="Failed to decode JSON"):
+                    await http.get_json(f"https://example.it{path}", source="test")
+                with pytest.raises(UpstreamError, match="Failed to decode JSON"):
+                    await http.post_json(f"https://example.it{path}", source="test", json_body={"a": 1})
+
+    async def test_merge_headers_dedup_and_empty_location_fast_fail(self, tmp_path: Path) -> None:
+        merged = _merge_headers(
+            "default-ua",
+            {"Accept": "text/plain", "accept": "application/json", "X-Test": "1", "x-test": "2"},
+        )
+        assert merged == {"accept": "application/json", "x-test": "2", "User-Agent": "default-ua"}
+
+        merged_ua = _merge_headers("default-ua", {"User-Agent": "ua1", "user-agent": "ua2"})
+        assert merged_ua == {"user-agent": "ua2"}
+
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(302, headers={"Location": "   "})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
+            with pytest.raises(UpstreamError, match="Empty redirect Location"):
+                await http.get_json("https://example.it/start", source="test")
+            assert calls == 1
+
+    async def test_close_and_maybe_unlink_suppresses_oserror_and_open_cancel_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. _close_and_maybe_unlink suppresses OSError on both close() and unlink()
+        class _BrokenFile:
+            def close(self) -> None:
+                raise OSError("close failed")
+
+        dest_dir = tmp_path / "cannot_unlink_dir"
+        dest_dir.mkdir()
+        _close_and_maybe_unlink(_BrokenFile(), dest_dir, unlink=True)  # type: ignore[arg-type]
+
+        # 2. CancelledError arriving during asyncio.to_thread(_open_dest_file, ...) after file opened
+        real_to_thread = asyncio.to_thread
+        opened_fhs: list[Any] = []
+
+        async def _cancel_after_open(func: Any, *args: Any, **kwargs: Any) -> Any:
+            if func is _open_dest_file:
+                fh = _open_dest_file(*args, **kwargs)
+                opened_fhs.append(fh)
+                raise asyncio.CancelledError()
+            return await real_to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr("tpl_lombardia_mcp.http_client.asyncio.to_thread", _cancel_after_open)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"payload")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+            http = HttpClient(_make_config(tmp_path), client=raw)
+            dest = tmp_path / "dl" / "cancel_open.zip"
+            with pytest.raises(asyncio.CancelledError):
+                await http.stream_to_file("https://example.it/file.zip", dest, source="gtfs")
+            assert len(opened_fhs) == 1
+            assert opened_fhs[0].closed is True
+            assert not dest.exists()

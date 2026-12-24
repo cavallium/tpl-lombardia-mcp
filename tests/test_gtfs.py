@@ -16,10 +16,12 @@ import pytest
 from tpl_lombardia_mcp.config import GTFS_FEEDS, ROME_TZ, Config
 from tpl_lombardia_mcp.gtfs import (
     GtfsEngine,
+    _format_ymd,
     _format_ymd_iso,
     _open_csv_member,
     _open_sqlite,
     _wall_clock_dt,
+    _wall_time_utc,
     format_gtfs_seconds,
     parse_gtfs_time,
     route_type_label,
@@ -843,7 +845,7 @@ async def test_validation_errors_and_corrupt_local_sqlite_recovery(tmp_path: Pat
             await engine.stop_ephemeris("atm", "ST_CENTRALE", date="not-a-date")
         with pytest.raises(ValueError, match="Invalid time value"):
             await engine.stop_ephemeris("atm", "ST_CENTRALE", start_time="25:00")
-        with pytest.raises(ValueError, match="stop must be a non-empty"):
+        with pytest.raises(ValueError, match=r"stop must be a non-empty stop_id, stop_code, or stop_name\."):
             await engine.stop_ephemeris("atm", "   ")
         with pytest.raises(UpstreamError):
             await engine.stop_ephemeris("atm", "Stop That Does Not Exist")
@@ -1587,3 +1589,313 @@ async def test_ensure_feed_wraps_oserror_and_falls_back_to_stale_cache(
         assert exc_info3.value.source == "gtfs:atm"
     finally:
         await http3.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dst_spring_forward_gap_windows_on_2026_03_29(tmp_path: Path) -> None:
+    # Spring-forward in Europe/Rome: 2026-03-29 (02:00 CET -> 03:00 CEST).
+    # Anchor = 2026-03-29 12:00+02:00 (10:00 UTC) - 12h = 2026-03-28 22:00 UTC = 2026-03-28 23:00+01:00.
+    # GTFS sec -> Rome wall clock:
+    #   01:30:00 -> 2026-03-29 00:30+01:00
+    #   02:30:00 -> 2026-03-29 01:30+01:00
+    #   02:50:00 -> 2026-03-29 01:50+01:00
+    #   03:00:00 -> 2026-03-29 03:00+02:00
+    #   03:15:00 -> 2026-03-29 03:15+02:00
+    #   03:45:00 -> 2026-03-29 03:45+02:00
+    zip_data = _make_zip_bytes(
+        {
+            "stops.txt": (
+                "stop_id,stop_name,stop_lat,stop_lon,location_type\n"
+                "ST_1,Milano Centrale,45.4859,9.2043,0\n"
+                "ST_2,Duomo,45.4642,9.1900,0\n"
+            ),
+            "routes.txt": "route_id,route_short_name,route_long_name,route_type\nR_N1,N1,Notturna 1,3\n",
+            "calendar_dates.txt": "service_id,date,exception_type\nSVC_SP,20260329,1\n",
+            "trips.txt": (
+                "route_id,service_id,trip_id,trip_headsign\n"
+                "R_N1,SVC_SP,T_0030,Duomo\n"
+                "R_N1,SVC_SP,T_0130,Duomo\n"
+                "R_N1,SVC_SP,T_0150,Duomo\n"
+                "R_N1,SVC_SP,T_0300,Duomo\n"
+                "R_N1,SVC_SP,T_0315,Duomo\n"
+                "R_N1,SVC_SP,T_0345,Duomo\n"
+            ),
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "T_0030,01:30:00,01:30:00,ST_1,1\n"
+                "T_0030,01:40:00,01:40:00,ST_2,2\n"
+                "T_0130,02:30:00,02:30:00,ST_1,1\n"
+                "T_0130,02:40:00,02:40:00,ST_2,2\n"
+                "T_0150,02:50:00,02:50:00,ST_1,1\n"
+                "T_0150,02:55:00,02:55:00,ST_2,2\n"
+                "T_0300,03:00:00,03:00:00,ST_1,1\n"
+                "T_0300,03:10:00,03:10:00,ST_2,2\n"
+                "T_0315,03:15:00,03:15:00,ST_1,1\n"
+                "T_0315,03:25:00,03:25:00,ST_2,2\n"
+                "T_0345,03:45:00,03:45:00,ST_1,1\n"
+                "T_0345,03:55:00,03:55:00,ST_2,2\n"
+            ),
+        }
+    )
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=zip_data))
+    try:
+        # 1) 01:45..02:30 (end falls in spring-forward gap -> clamped to 01:59:59+01:00)
+        ep1 = await engine.stop_ephemeris("atm", "ST_1", date="2026-03-29", start_time="01:45", end_time="02:30")
+        assert [d["trip_id"] for d in ep1["departures"]] == ["T_0150"]
+        assert ep1["departures"][0]["departure_datetime"] == "2026-03-29T01:50:00+01:00"
+
+        # 2) 00:30..02:30 (captures everything up to 01:59:59+01:00, excludes 03:00+02:00)
+        ep2 = await engine.stop_ephemeris("atm", "ST_1", date="2026-03-29", start_time="00:30", end_time="02:30")
+        assert [d["trip_id"] for d in ep2["departures"]] == ["T_0030", "T_0130", "T_0150"]
+
+        # 3) 02:30..03:30 (start falls in spring-forward gap -> clamped to 03:00:00+02:00)
+        ep3 = await engine.stop_ephemeris("atm", "ST_1", date="2026-03-29", start_time="02:30", end_time="03:30")
+        assert [d["trip_id"] for d in ep3["departures"]] == ["T_0300", "T_0315"]
+        assert [d["departure_datetime"] for d in ep3["departures"]] == [
+            "2026-03-29T03:00:00+02:00",
+            "2026-03-29T03:15:00+02:00",
+        ]
+
+        # 4) 02:10..02:50 (both endpoints inside nonexistent gap -> empty window)
+        ep4 = await engine.stop_ephemeris("atm", "ST_1", date="2026-03-29", start_time="02:10", end_time="02:50")
+        assert ep4["departures"] == []
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_extreme_dates_huge_gtfs_hours_and_int64_overflow_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1) _format_ymd always zero-pads 4-digit years
+    assert _format_ymd(date(5, 3, 7)) == "00050307"
+    assert _format_ymd(date(2026, 12, 24)) == "20261224"
+
+    # 2) parse_gtfs_time caps hours at 999
+    assert parse_gtfs_time("999:59:59") == 999 * 3600 + 59 * 60 + 59
+    assert parse_gtfs_time("1000:00:00") is None
+    assert parse_gtfs_time("99999999999999999999999:00:00") is None
+
+    # 3) CSV integers outside signed 64-bit SQLite range are safely discarded/defaulted
+    huge_int = str(1 << 63)
+    huge_neg = str(-(1 << 63) - 1)
+    zip_data = _make_zip_bytes(
+        {
+            "stops.txt": (f"stop_id,stop_name,stop_lat,stop_lon,location_type\nST_1,Stop One,45.48,9.20,{huge_int}\n"),
+            "routes.txt": (f"route_id,route_short_name,route_long_name,route_type\nR1,1,Line 1,{huge_int}\n"),
+            "trips.txt": (f"route_id,service_id,trip_id,trip_headsign,direction_id\nR1,SVC,T1,Dest,{huge_neg}\n"),
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type\n"
+                f"T1,08:10:00,08:10:00,ST_1,{huge_int},{huge_int},{huge_neg}\n"
+                "T1,1000:00:00,1000:00:00,ST_1,2,0,0\n"
+            ),
+            "calendar.txt": (
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                f"SVC,1,1,1,1,1,1,1,20261201,20261231\n"
+                f"SVC_HUGE,{huge_int},0,0,0,0,0,0,20261201,20261231\n"
+            ),
+            "calendar_dates.txt": (f"service_id,date,exception_type\nSVC,20261218,{huge_int}\n"),
+        }
+    )
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=zip_data))
+    try:
+        meta = await engine.ensure_feed("atm")
+        assert meta["stops_count"] == 1
+        assert meta["routes_count"] == 1
+        assert meta["trips_count"] == 1
+
+        # 0001-01-01 and 9999-12-31 are rejected with ValueError
+        for extreme in ("0001-01-01", "9999-12-31"):
+            with pytest.raises(ValueError, match="1900 and 9998"):
+                await engine.stop_ephemeris("atm", "ST_1", date=extreme, start_time="08:00", end_time="09:00")
+
+        # 4) OverflowError during indexing converts cleanly to UpstreamError with no leftover tmp files
+        def _boom_load_stops(*args: Any, **kwargs: Any) -> None:
+            raise OverflowError("Python int too large to convert to SQLite INTEGER")
+
+        monkeypatch.setattr("tpl_lombardia_mcp.gtfs._load_stops", _boom_load_stops)
+        dummy_zip = tmp_path / "overflow.zip"
+        dummy_zip.write_bytes(zip_data)
+        target_db = tmp_path / "overflow_out" / "atm.sqlite"
+        with pytest.raises(UpstreamError, match="Failed to index GTFS archive") as exc_info:
+            engine._build_sqlite_from_zip("atm", dummy_zip, target_db, {})
+        assert exc_info.value.source == "gtfs:atm"
+        assert list(target_db.parent.iterdir()) == []
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_missing_or_tied_stop_sequence_and_dedup_key(tmp_path: Path) -> None:
+    zip_data = _make_zip_bytes(
+        {
+            "stops.txt": (
+                "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n"
+                "HUB,Centrale,45.48,9.20,1,\n"
+                "ST_1,Centrale P1,45.48,9.20,0,HUB\n"
+                "ST_2,Centrale P2,45.48,9.20,0,HUB\n"
+            ),
+            "routes.txt": "route_id,route_short_name,route_long_name,route_type\nR1,10,Linea 10,3\n",
+            "calendar.txt": (
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "ALL,1,1,1,1,1,1,1,20261201,20261231\n"
+            ),
+            "trips.txt": (
+                "route_id,service_id,trip_id,trip_headsign\n"
+                "R1,ALL,T_MISSING_SEQ,Capolinea\n"
+                "R1,ALL,T_TIED_MAX,Capolinea\n"
+            ),
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                # Missing stop_sequence on both rows -> both default to 0, min==max -> max_stop_seq must be NULL
+                "T_MISSING_SEQ,08:05:00,08:05:00,ST_1,\n"
+                "T_MISSING_SEQ,08:10:00,08:10:00,ST_2,\n"
+                # Tied max stop_sequence (1, 2, 2) -> max_seq_count=2 -> max_stop_seq must be NULL
+                "T_TIED_MAX,08:15:00,08:15:00,ST_1,1\n"
+                "T_TIED_MAX,08:20:00,08:20:00,ST_1,2\n"
+                "T_TIED_MAX,08:25:00,08:25:00,ST_2,2\n"
+            ),
+        }
+    )
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=zip_data))
+    try:
+        await engine.ensure_feed("atm")
+        db_path = http.config.cache_dir / "atm.sqlite"
+        conn = _open_sqlite(db_path, readonly=True)
+        try:
+            rows = dict(conn.execute("SELECT trip_id, max_stop_seq FROM trips").fetchall())
+            assert rows["T_MISSING_SEQ"] is None
+            assert rows["T_TIED_MAX"] is None
+        finally:
+            conn.close()
+
+        # All 5 rows across HUB's child stops must be returned (neither dropped as terminus nor collapsed by dedup)
+        ep = await engine.stop_ephemeris("atm", "HUB", date="2026-12-18", start_time="08:00", end_time="09:00")
+        assert ep["count"] == 5
+        assert [d["departure_time"] for d in ep["departures"]] == [
+            "08:05:00",
+            "08:10:00",
+            "08:15:00",
+            "08:20:00",
+            "08:25:00",
+        ]
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_include_arrivals_with_null_departure_time(tmp_path: Path) -> None:
+    zip_data = _make_zip_bytes(
+        {
+            "stops.txt": (
+                "stop_id,stop_name,stop_lat,stop_lon,location_type\n"
+                "ST_A,Milano Centrale,45.4859,9.2043,0\n"
+                "ST_B,Bergamo,45.6908,9.6754,0\n"
+            ),
+            "routes.txt": "route_id,route_short_name,route_long_name,route_type\nR1,RE2,Milano-Bergamo,2\n",
+            "calendar.txt": (
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "ALL,1,1,1,1,1,1,1,20261201,20261231\n"
+            ),
+            "trips.txt": "route_id,service_id,trip_id,trip_headsign\nR1,ALL,T1,Bergamo\n",
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "T1,08:05:00,08:05:00,ST_A,1\n"
+                # Terminus with arrival_time populated and departure_time blank
+                "T1,08:53:00,,ST_B,2\n"
+            ),
+        }
+    )
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=zip_data))
+    try:
+        ep_default = await engine.stop_ephemeris("atm", "ST_B", date="2026-12-18", start_time="08:00", end_time="09:00")
+        assert ep_default["count"] == 0
+
+        ep_arr = await engine.stop_ephemeris(
+            "atm",
+            "ST_B",
+            date="2026-12-18",
+            start_time="08:00",
+            end_time="09:00",
+            include_arrivals=True,
+        )
+        assert ep_arr["count"] == 1
+        item = ep_arr["departures"][0]
+        assert item["trip_id"] == "T1"
+        assert item["departure_time"] is None
+        assert item["departure_datetime"] is None
+        assert item["gtfs_departure_time"] is None
+        assert item["arrival_time"] == "08:53:00"
+        assert item["arrival_datetime"] == "2026-12-18T08:53:00+01:00"
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalid_calendar_rows_skipped_and_readonly_sqlite_never_creates_file(tmp_path: Path) -> None:
+    zip_data = _make_zip_bytes(
+        {
+            "stops.txt": "stop_id,stop_name,stop_lat,stop_lon,location_type\nST_1,Duomo,45.46,9.19,0\n",
+            "routes.txt": "route_id,route_short_name,route_long_name,route_type\nR1,M1,Metro 1,1\n",
+            "calendar.txt": (
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "SVC_VALID,1,1,1,1,1,1,1,20261210,20261220\n"
+                # Reversed start_date > end_date -> must be skipped
+                "SVC_REVERSED,1,1,1,1,1,1,1,20261231,20261201\n"
+                # Invalid calendar date -> must be skipped
+                "SVC_BAD_DATE,1,1,1,1,1,1,1,20260230,20261231\n"
+                # Non-date strings that would lexicographically match -> must be skipped
+                "SVC_GARBAGE,1,1,1,1,1,1,1,00000000,99999999\n"
+            ),
+            "trips.txt": (
+                "route_id,service_id,trip_id,trip_headsign\n"
+                "R1,SVC_VALID,T_VALID,Sesto\n"
+                "R1,SVC_REVERSED,T_REV,Sesto\n"
+                "R1,SVC_BAD_DATE,T_BAD,Sesto\n"
+                "R1,SVC_GARBAGE,T_GARB,Sesto\n"
+            ),
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "T_VALID,08:10:00,08:10:00,ST_1,1\n"
+                "T_REV,08:15:00,08:15:00,ST_1,1\n"
+                "T_BAD,08:20:00,08:20:00,ST_1,1\n"
+                "T_GARB,08:25:00,08:25:00,ST_1,1\n"
+            ),
+        }
+    )
+    engine, http = _make_engine(tmp_path, lambda req: httpx.Response(200, content=zip_data))
+    try:
+        # 1) _open_sqlite(missing, readonly=True) must NOT create a 0-byte file
+        missing_db = tmp_path / "does_not_exist.sqlite"
+        with pytest.raises(sqlite3.OperationalError):
+            _open_sqlite(missing_db, readonly=True)
+        assert not missing_db.exists()
+
+        assert engine._read_meta(missing_db) is None
+        assert not missing_db.exists()
+
+        with pytest.raises(UpstreamError):
+            engine._search_sync(missing_db, "stops", "Duomo", None, None, 1.0, 10)
+        assert not missing_db.exists()
+
+        # 2) Only SVC_VALID is loaded from calendar.txt; invalid rows neither pollute bounds nor activate services
+        meta = await engine.ensure_feed("atm")
+        assert meta["min_date"] == "20261210"
+        assert meta["max_date"] == "20261220"
+
+        ep = await engine.stop_ephemeris("atm", "ST_1", date="2026-12-15", start_time="08:00", end_time="09:00")
+        assert [d["trip_id"] for d in ep["departures"]] == ["T_VALID"]
+    finally:
+        await http.aclose()
+
+
+def test_wall_time_utc_spring_forward_gap_pre_1970_and_post_3000() -> None:
+    # Pre-1970 Rome DST spring-forward: 1966-05-22 00:00 CET -> 01:00 CEST (UTC 1966-05-21T23:00:00Z)
+    pre_date = date(1966, 5, 22)
+    assert _wall_time_utc(pre_date, 30 * 60, fold=0) == datetime(1966, 5, 21, 23, 0, 0, tzinfo=UTC)
+    assert _wall_time_utc(pre_date, 30 * 60, fold=1) == datetime(1966, 5, 21, 22, 59, 59, tzinfo=UTC)
+
+    # Post-3000 Rome DST spring-forward: 3050-03-31 02:00 CET -> 03:00 CEST (UTC 3050-03-31T01:00:00Z)
+    post_date = date(3050, 3, 31)
+    assert _wall_time_utc(post_date, 2 * 3600 + 30 * 60, fold=0) == datetime(3050, 3, 31, 1, 0, 0, tzinfo=UTC)
+    assert _wall_time_utc(post_date, 2 * 3600 + 30 * 60, fold=1) == datetime(3050, 3, 31, 0, 59, 59, tzinfo=UTC)

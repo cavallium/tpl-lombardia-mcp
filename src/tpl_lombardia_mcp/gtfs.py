@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -32,6 +32,8 @@ from .config import GTFS_FEEDS, ROME_TZ, GtfsFeedSpec
 from .http_client import HttpClient, UpstreamError, fold_text, haversine_km, rome_now
 
 _SCHEMA_VERSION = "2"
+_SQLITE_INT64_MIN = -(1 << 63)
+_SQLITE_INT64_MAX = (1 << 63) - 1
 
 WHITELISTED_FILES: frozenset[str] = frozenset(
     {
@@ -132,8 +134,16 @@ def route_type_label(route_type: int | None) -> str:
     return "unknown"
 
 
+def _to_sqlite_int(val: Any) -> int | None:
+    """Coerce CSV integer values to signed 64-bit SQLite integers, discarding out-of-range values."""
+    parsed = to_int(val)
+    if parsed is None or not (_SQLITE_INT64_MIN <= parsed <= _SQLITE_INT64_MAX):
+        return None
+    return parsed
+
+
 def parse_gtfs_time(raw: str | None) -> int | None:
-    """Parse GTFS H:MM:SS / HH:MM:SS (including >=24:00:00) into integer seconds, or None if blank/invalid."""
+    """Parse GTFS H:MM:SS / HH:MM:SS (including >=24:00:00, up to 999h) into integer seconds, or None."""
     if raw is None:
         return None
     text = raw.strip()
@@ -148,7 +158,7 @@ def parse_gtfs_time(raw: str | None) -> int | None:
         seconds = int(parts[2])
     except ValueError:
         return None
-    if hours < 0 or not (0 <= minutes < 60) or not (0 <= seconds < 60):
+    if not (0 <= hours <= 999) or not (0 <= minutes < 60) or not (0 <= seconds < 60):
         return None
     return hours * 3600 + minutes * 60 + seconds
 
@@ -166,6 +176,10 @@ def _format_hhmm(sec: int) -> str:
     hours, rem = divmod(sec, 3600)
     minutes = rem // 60
     return f"{hours:02d}:{minutes:02d}"
+
+
+def _format_ymd(d: date) -> str:
+    return f"{d.year:04d}{d.month:02d}{d.day:02d}"
 
 
 def _format_ymd_iso(ymd: str | None) -> str | None:
@@ -222,7 +236,7 @@ def _wall_time_utc(base_date: date, sec: int, *, fold: int) -> datetime:
         dt_date = base_date
         hours, rem = divmod(sec, 3600)
         minutes, seconds = divmod(rem, 60)
-    return datetime(
+    utc_0 = datetime(
         dt_date.year,
         dt_date.month,
         dt_date.day,
@@ -230,8 +244,34 @@ def _wall_time_utc(base_date: date, sec: int, *, fold: int) -> datetime:
         minutes,
         seconds,
         tzinfo=ROME_TZ,
-        fold=fold,
+        fold=0,
     ).astimezone(UTC)
+    utc_1 = datetime(
+        dt_date.year,
+        dt_date.month,
+        dt_date.day,
+        hours,
+        minutes,
+        seconds,
+        tzinfo=ROME_TZ,
+        fold=1,
+    ).astimezone(UTC)
+    if utc_0 > utc_1:
+        # Nonexistent local wall-clock time inside a DST spring-forward gap:
+        # binary-search the exact UTC transition instant where the local offset changes.
+        lo = 0
+        hi = int((utc_0 - utc_1).total_seconds())
+        pre_offset = utc_1.astimezone(ROME_TZ).utcoffset()
+        while lo < hi:
+            mid = (lo + hi) // 2
+            candidate = utc_1 + timedelta(seconds=mid)
+            if candidate.astimezone(ROME_TZ).utcoffset() == pre_offset:
+                lo = mid + 1
+            else:
+                hi = mid
+        utc_trans = utc_1 + timedelta(seconds=lo)
+        return utc_trans if fold == 0 else utc_trans - timedelta(seconds=1)
+    return utc_0 if fold == 0 else utc_1
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -320,7 +360,7 @@ def _open_csv_member(
     max_bytes: int,
     total_counter: list[int],
     source: str,
-) -> Iterator[csv.DictReader[str]]:
+) -> Generator[csv.DictReader[str], None, None]:
     raw_stream = zf.open(info, "r")
     text_stream: io.TextIOWrapper | None = None
     try:
@@ -345,7 +385,10 @@ def _open_csv_member(
 
 
 def _open_sqlite(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), timeout=5.0)
+    if readonly:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    else:
+        conn = sqlite3.connect(str(path), timeout=5.0)
     try:
         conn.execute("PRAGMA busy_timeout=5000")
         if readonly:
@@ -505,7 +548,7 @@ def _load_stops(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_siz
             if not stop_id:
                 continue
             stop_name = _col(row, "stop_name")
-            loc_type = to_int(_col(row, "location_type"))
+            loc_type = _to_sqlite_int(_col(row, "location_type"))
             yield (
                 stop_id,
                 _col(row, "stop_code"),
@@ -545,7 +588,7 @@ def _load_routes(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_si
                 fold_text(short_name),
                 long_name,
                 fold_text(long_name),
-                to_int(_col(row, "route_type")),
+                _to_sqlite_int(_col(row, "route_type")),
                 _col(row, "route_color"),
             )
 
@@ -572,7 +615,7 @@ def _load_trips(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_siz
                 _col(row, "service_id"),
                 _col(row, "trip_headsign"),
                 _col(row, "trip_short_name"),
-                to_int(_col(row, "direction_id")),
+                _to_sqlite_int(_col(row, "direction_id")),
             )
 
     _insert_batched(
@@ -586,6 +629,7 @@ def _load_trips(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_siz
 
 
 def _load_stop_times(conn: sqlite3.Connection, reader: csv.DictReader[str], batch_size: int) -> int:
+    # Per trip_id: [min_seq, max_seq, max_seq_count, total_count]
     trip_stats: dict[str, list[int]] = {}
 
     def _rows() -> Iterator[tuple[Any, ...]]:
@@ -594,15 +638,20 @@ def _load_stop_times(conn: sqlite3.Connection, reader: csv.DictReader[str], batc
             stop_id = _col(row, "stop_id")
             if not trip_id or not stop_id:
                 continue
-            seq_val = to_int(_col(row, "stop_sequence"))
+            seq_val = _to_sqlite_int(_col(row, "stop_sequence"))
             stop_seq = seq_val if seq_val is not None else 0
             stats = trip_stats.get(trip_id)
             if stats is None:
-                trip_stats[trip_id] = [stop_seq, 1]
+                trip_stats[trip_id] = [stop_seq, stop_seq, 1, 1]
             else:
-                if stop_seq > stats[0]:
+                if stop_seq < stats[0]:
                     stats[0] = stop_seq
-                stats[1] += 1
+                if stop_seq > stats[1]:
+                    stats[1] = stop_seq
+                    stats[2] = 1
+                elif stop_seq == stats[1]:
+                    stats[2] += 1
+                stats[3] += 1
             yield (
                 trip_id,
                 stop_seq,
@@ -610,8 +659,8 @@ def _load_stop_times(conn: sqlite3.Connection, reader: csv.DictReader[str], batc
                 parse_gtfs_time(_col(row, "arrival_time")),
                 parse_gtfs_time(_col(row, "departure_time")),
                 _col(row, "stop_headsign"),
-                to_int(_col(row, "pickup_type")),
-                to_int(_col(row, "drop_off_type")),
+                _to_sqlite_int(_col(row, "pickup_type")),
+                _to_sqlite_int(_col(row, "drop_off_type")),
             )
 
     count = _insert_batched(
@@ -626,7 +675,10 @@ def _load_stop_times(conn: sqlite3.Connection, reader: csv.DictReader[str], batc
     if trip_stats:
         conn.executemany(
             "UPDATE trips SET max_stop_seq = ?, stop_count = ? WHERE trip_id = ?",
-            ((stats[0], stats[1], trip_id) for trip_id, stats in trip_stats.items()),
+            (
+                (None if (stats[0] == stats[1] or stats[2] > 1) else stats[1], stats[3], trip_id)
+                for trip_id, stats in trip_stats.items()
+            ),
         )
     return count
 
@@ -645,13 +697,15 @@ def _load_calendar(
             service_id = _col(row, "service_id")
             if not service_id:
                 continue
-            days = [to_int(_col(row, col)) or 0 for col in _WEEKDAY_COLUMNS]
             start_d = _col(row, "start_date")
             end_d = _col(row, "end_date")
+            if not (_is_valid_ymd(start_d) and _is_valid_ymd(end_d) and start_d <= end_d):
+                continue
+            days = [_to_sqlite_int(_col(row, col)) or 0 for col in _WEEKDAY_COLUMNS]
             if any(days):
-                if _is_valid_ymd(start_d) and (min_date is None or start_d < min_date):
+                if min_date is None or start_d < min_date:
                     min_date = start_d
-                if _is_valid_ymd(end_d) and (max_date is None or end_d > max_date):
+                if max_date is None or end_d > max_date:
                     max_date = end_d
             yield (service_id, *days, start_d, end_d)
 
@@ -680,7 +734,7 @@ def _load_calendar_dates(
         for row in reader:
             service_id = _col(row, "service_id")
             dt_str = _col(row, "date")
-            exc_type = to_int(_col(row, "exception_type"))
+            exc_type = _to_sqlite_int(_col(row, "exception_type"))
             if not service_id or not dt_str or exc_type is None:
                 continue
             if exc_type == 1 and _is_valid_ymd(dt_str):
@@ -979,6 +1033,7 @@ class GtfsEngine:
             zlib.error,
             csv.Error,
             EOFError,
+            OverflowError,
             RuntimeError,
         ) as exc:
             raise UpstreamError(
@@ -1390,7 +1445,7 @@ class GtfsEngine:
 
     @staticmethod
     def _active_services_sync(conn: sqlite3.Connection, service_date: date) -> set[str]:
-        ymd = service_date.strftime("%Y%m%d")
+        ymd = _format_ymd(service_date)
         weekday_col = _WEEKDAY_COLUMNS[service_date.weekday()]
         active: set[str] = {
             row[0]
@@ -1458,7 +1513,7 @@ class GtfsEngine:
             route_filter_folded = fold_text(route_raw) if route_raw is not None else None
             unmatchable_route = route_raw is not None and not route_filter_folded
 
-            seen_keys: set[tuple[str, str, int]] = set()
+            seen_keys: set[tuple[str, str, int, str, int]] = set()
             collected: list[tuple[datetime, str, str, int, dict[str, Any]]] = []
 
             if not unmatchable_route:
@@ -1483,15 +1538,22 @@ class GtfsEngine:
                             "JOIN routes r ON r.route_id = t.route_id "
                             "JOIN stops s ON s.stop_id = st.stop_id "
                             f"WHERE st.stop_id IN ({placeholders}) "
-                            "AND st.departure_sec BETWEEN ? AND ?"
                         )
-                        params: list[Any] = [*chunk, min_sec, max_sec]
-                        if not include_arrivals:
+                        params: list[Any] = [*chunk]
+                        if include_arrivals:
                             sql += (
-                                " AND COALESCE(st.pickup_type, 0) != 1"
-                                " AND NOT (t.stop_count > 1 AND t.max_stop_seq IS NOT NULL"
-                                " AND st.stop_sequence = t.max_stop_seq)"
+                                "AND ((st.departure_sec BETWEEN ? AND ?) "
+                                "OR (st.departure_sec IS NULL AND st.arrival_sec BETWEEN ? AND ?))"
                             )
+                            params.extend([min_sec, max_sec, min_sec, max_sec])
+                        else:
+                            sql += (
+                                "AND st.departure_sec BETWEEN ? AND ? "
+                                "AND COALESCE(st.pickup_type, 0) != 1 "
+                                "AND NOT (t.stop_count > 1 AND t.max_stop_seq IS NOT NULL "
+                                "AND st.stop_sequence = t.max_stop_seq)"
+                            )
+                            params.extend([min_sec, max_sec])
                         if route_filter_folded is not None:
                             sql += " AND (r.route_short_name_folded = ? OR r.route_id_folded = ?)"
                             params.extend([route_filter_folded, route_filter_folded])
@@ -1499,28 +1561,42 @@ class GtfsEngine:
                         for row in conn.execute(sql, params):
                             if row["service_id"] not in active_services:
                                 continue
-                            dep_sec = int(row["departure_sec"])
-                            wall_dt = _wall_clock_dt(svc_date, dep_sec)
+                            dep_sec_raw = row["departure_sec"]
+                            arr_sec_raw = row["arrival_sec"]
+                            if dep_sec_raw is not None:
+                                event_sec = int(dep_sec_raw)
+                            elif arr_sec_raw is not None:
+                                event_sec = int(arr_sec_raw)
+                            else:
+                                continue
+                            wall_dt = _wall_clock_dt(svc_date, event_sec)
                             wall_utc = wall_dt.astimezone(UTC)
                             if not (win_start_utc <= wall_utc <= win_end_utc):
                                 continue
 
-                            dedup_key = (svc_date_iso, row["trip_id"], row["stop_sequence"])
+                            dedup_key = (
+                                svc_date_iso,
+                                row["trip_id"],
+                                int(row["stop_sequence"]),
+                                row["stop_id"],
+                                event_sec,
+                            )
                             if dedup_key in seen_keys:
                                 continue
                             seen_keys.add(dedup_key)
 
-                            arr_sec = row["arrival_sec"]
                             arr_wall_time = (
-                                _wall_clock_dt(svc_date, int(arr_sec)).strftime("%H:%M:%S")
-                                if arr_sec is not None
+                                _wall_clock_dt(svc_date, int(arr_sec_raw)).strftime("%H:%M:%S")
+                                if arr_sec_raw is not None
                                 else None
                             )
                             headsign = row["stop_headsign"] or row["trip_headsign"] or ""
                             dep_item: dict[str, Any] = {
-                                "departure_time": wall_dt.strftime("%H:%M:%S"),
-                                "departure_datetime": wall_dt.isoformat(),
-                                "gtfs_departure_time": format_gtfs_seconds(dep_sec),
+                                "departure_time": wall_dt.strftime("%H:%M:%S") if dep_sec_raw is not None else None,
+                                "departure_datetime": wall_dt.isoformat() if dep_sec_raw is not None else None,
+                                "gtfs_departure_time": (
+                                    format_gtfs_seconds(int(dep_sec_raw)) if dep_sec_raw is not None else None
+                                ),
                                 "arrival_time": arr_wall_time,
                                 "service_date": svc_date_iso,
                                 "route_id": row["route_id"],
@@ -1536,6 +1612,8 @@ class GtfsEngine:
                                 "stop_name": row["stop_name"],
                                 "stop_sequence": row["stop_sequence"],
                             }
+                            if dep_sec_raw is None:
+                                dep_item["arrival_datetime"] = wall_dt.isoformat()
                             if row["trip_short_name"]:
                                 dep_item["trip_short_name"] = row["trip_short_name"]
                             if row["platform_code"]:
@@ -1599,7 +1677,7 @@ class GtfsEngine:
     ) -> dict[str, Any]:
         """Compute scheduled departures at a stop with full GTFS calendar & overnight support."""
         if not isinstance(stop, str) or not stop.strip():
-            raise ValueError("stop must be a non-empty stop_id or stop_name.")
+            raise ValueError("stop must be a non-empty stop_id, stop_code, or stop_name.")
         capped_limit = clamp_limit(limit, default=30, max_limit=200)
         normalized_route = clean_str(route_short_name)
 
@@ -1658,7 +1736,7 @@ class GtfsEngine:
         if "candidate_stops" in computed:
             response["candidate_stops"] = computed["candidate_stops"]
 
-        target_ymd = target_date.strftime("%Y%m%d")
+        target_ymd = _format_ymd(target_date)
         min_ymd = feed_meta.get("min_date")
         max_ymd = feed_meta.get("max_date")
         if (min_ymd and target_ymd < min_ymd) or (max_ymd and target_ymd > max_ymd):
